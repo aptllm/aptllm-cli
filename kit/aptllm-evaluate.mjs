@@ -56,8 +56,20 @@ try {
         " on the runner or update aptllm.json.",
     );
   if (run.error) throw run.error;
-  if (run.status !== 0)
-    throw Error(run.stderr.slice(-1000) || "Evaluation failed");
+  if (run.status !== 0) {
+    if (new URL(import.meta.url).search !== "?local")
+      throw Error(run.stderr.slice(-1000) || "Evaluation failed");
+    const bytes = Buffer.from(run.stderr);
+    if (bytes.length <= 1000) throw Error(run.stderr || "Evaluation failed");
+    let head = 480, tail = bytes.length - 480;
+    while ((bytes[head] & 0xc0) === 0x80) head--;
+    while ((bytes[tail] & 0xc0) === 0x80) tail++;
+    throw Error(
+      bytes.toString("utf8", 0, head) +
+      "\n... " + (tail - head) + " bytes omitted ...\n" +
+      bytes.toString("utf8", tail),
+    );
+  }
   const output = JSON.parse(run.stdout);
   const key = spec.seeds ? "samples" : spec.criteria ? "metrics" : "score";
   if (!Object.hasOwn(output, key)) throw Error("Expected " + key);

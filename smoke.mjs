@@ -87,6 +87,13 @@ try {
   assert.match(first.next, /aptllm try/);
   writeFileSync(file("test_search.py"), "def test_encode(): encode()");
   writeFileSync(file("encoder.py"), "def encode(): pass\ndef test_encode(): encode()");
+  run("git", ["init", "-q"]);
+  run("git", ["add", "encoder.py"]);
+  writeFileSync(file(".gitignore"), "encoder.py\nignored.py\n");
+  const count = JSON.parse(cli("scan")).files;
+  writeFileSync(file("ignored.py"), "def encode(): pass\ndef test_encode(): encode()");
+  assert.equal(JSON.parse(cli("scan")).files, count);
+  assert.equal(JSON.parse(cli("scan", ".", "--include-ignored")).files, count + 1);
   const paths = JSON.parse(cli("scan")).opportunities.map((item) => item.path);
   assert(paths.includes("encoder.py") && !paths.includes("test_search.py"));
   writeFileSync(file("encoder.rs"), "fn main() {}");
@@ -201,6 +208,18 @@ try {
     reported,
     `score=7\nbenchmark=${check.benchmark}\nresult={"score":7}\n`,
   );
+  const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
+  writeFileSync(file("evaluate.mjs"), failure);
+  assert.throws(() => cli("baseline"), (err) => {
+    assert.equal(err.stdout, "");
+    assert.match(err.stderr, /first cause\n.*\n.*bytes omitted.*\n.*\nlast cause/);
+    assert(!err.stderr.includes("�") && Buffer.byteLength(err.stderr) < 1100);
+    return true;
+  });
+  assert.throws(() => action(), (err) => {
+    assert(!err.stderr.includes("first cause") && !err.stderr.includes("last cause"));
+    return true;
+  });
   const spec = JSON.parse(readFileSync(manifest));
   spec.criteria = [
     { name: "hits", direction: "max", weight: 2, min: 1 },
