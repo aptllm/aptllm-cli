@@ -107,11 +107,15 @@ Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for 
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
+In development builds, `compare` lists improved pairs with secondary regressions under `regressedCriteria`. Each entry includes a one-based pair number and the metric names to review, including zero-weight metrics. Check these tradeoffs before accepting an overall gain. Invalid pairs still fail the command.
+
 ## Selecting checks and reviewing workflow changes
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
 
 After a rename, `check --all` and `setup --all --dry-run` warn on stderr about stale or missing challenge names in generated repository workflows. Use `aptllm check --all --require-workflow` in CI to require the generated workflow and matching literal challenge lists in both jobs. This checks the generator's layout only. Custom workflows can keep using ordinary checks. Review local changes before updating the file. These options require CLI 0.6.0 or later.
+
+In development builds, use `aptllm check --all --report-only quality --require-workflow` when only `quality` should report. Pass multiple names separated by commas. Every manifest is still checked. Both generated jobs must cover exactly those names once. Omit `--require-workflow` for advisory checks. This command leaves workflows and public sharing settings unchanged.
 
 ## Upgrading from 0.5.0
 
