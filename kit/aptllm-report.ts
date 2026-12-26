@@ -18,6 +18,7 @@ export async function submit(
   const endpoint = new URL("/v1/actions/results", origin);
   const body = JSON.stringify({
     version: 1,
+    publicPush: env.APTLLM_PUBLIC_CHALLENGE === need("APTLLM_CHALLENGE") ? true : undefined,
     challenge: need("APTLLM_CHALLENGE"),
     revision: need("GITHUB_SHA"),
     benchmark: env.APTLLM_BENCHMARK || undefined,

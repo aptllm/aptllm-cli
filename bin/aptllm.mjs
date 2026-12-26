@@ -33,9 +33,9 @@ function evaluation(path) {
     evaluate: [
       "bash",
       "-ec",
-      "build=$(mktemp -d .aptllm-build.XXXXXXXX); " +
+      "build=$(mktemp -d .aptllm-build.XXXXXXXX); trap 'rm -rf -- \"$build\"' EXIT; " +
         compiler +
-        ' "$1" -o "$build/measure"; exec "$build/measure"',
+        ' "$1" -o "$build/measure"; "$build/measure"',
       "aptllm",
       file,
     ],
@@ -417,9 +417,11 @@ function repeated(criteria, direction, seeds, input) {
     .length(seeds.length)
     .parse(input);
   const bySeed = new Map(rows.map((row) => [row.seed, row.metrics]));
+  const failures = [];
   const samples = seeds.map((seed) => {
     if (!bySeed.has(seed)) throw Error("Missing evaluation for seed " + seed);
-    const { metrics } = composite(criteria, direction, bySeed.get(seed));
+    const { metrics, error } = composite(criteria, direction, bySeed.get(seed));
+    if (error) failures.push("seed " + seed + ": " + error);
     return { seed, metrics };
   });
   const means = Object.fromEntries(
@@ -428,7 +430,10 @@ function repeated(criteria, direction, seeds, input) {
       samples.reduce((sum, s) => sum + s.metrics[name], 0) / samples.length,
     ]),
   );
-  return { ...composite(criteria, direction, means), samples };
+  const aggregate = composite(criteria, direction, means);
+  return failures.length
+    ? { metrics: aggregate.metrics, score: null, error: failures[0], samples }
+    : { ...aggregate, samples };
 }
 
 // github
@@ -486,6 +491,8 @@ function fingerprint(
     hash.update(JSON.stringify(criteriaSchema.parse(criteria)));
   if (seeds !== undefined) {
     check(criteria, "Repeated seeds require criteria");
+    if (criteria?.some((c) => c.min !== undefined || c.max !== undefined))
+      hash.update("per-seed-limits-v1");
     hash.update(JSON.stringify(seedsSchema.parse(seeds)));
   }
   for (const [p, b] of fixtures)
@@ -571,7 +578,9 @@ var configSchema = z7.object({
   inputs: z7.array(file).max(64),
   direction: z7.enum(["max", "min"]),
   evaluate: z7.union([argv, execution]),
-  timeoutMs: z7.number().int().positive(),
+  propose: argv.optional(),
+  proposalInputs: z7.array(file).optional(),
+  timeoutMs: z7.number().int().positive().max(2147478647),
   ideas: z7.array(text2).max(32).optional(),
 });
 var findingSchema = z7.object({
@@ -642,7 +651,7 @@ function inspectChallenge(root, raw) {
       throw Error("Working directory must contain a staged file");
   }
   const paths = [...editableFiles(config), ...config.inputs];
-  if (new Set(paths).size !== paths.length)
+  if (new Set(paths.map((path) => path.toLowerCase())).size !== paths.length)
     throw Error("Each file should appear once");
   for (const path of paths) checkPath(root, path);
   const candidate = editableFiles(config).map(path => {
@@ -713,6 +722,36 @@ function proposedChallenge(root, name, positionals, values) {
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
 // start running on push until the workflow is reviewed again.
+function workflowCoverage(content, names, required = false) {
+  if (!content?.startsWith("name: AptLLM repository measurements")) {
+    if (required) throw Error("Expected a generated AptLLM repository workflow");
+    return;
+  }
+  const issues = [];
+  // Inspect only the generated literal inputs. Never rewrite customized steps.
+  for (const [job, key] of [["evaluate", "challenge"], ["report", "APTLLM_CHALLENGE"]]) {
+    const lines = content.split(/\r?\n/);
+    const start = lines.indexOf("  " + job + ":");
+    const found = [];
+    for (let i = start + 1; start >= 0 && i < lines.length; i++) {
+      if (/^  \S/.test(lines[i])) break;
+      const prefix = "          " + key + ":";
+      if (!lines[i].startsWith(prefix)) continue;
+      const match = /^\s*(["']?)([\w.-]+)\1\s*(?:#.*)?$/.exec(lines[i].slice(prefix.length));
+      if (match) found.push(match[2]);
+      else issues.push(job + " has a nonliteral " + key);
+    }
+    for (const name of new Set(found)) {
+      if (!names.includes(name)) issues.push(job + " retired " + name);
+      if (found.indexOf(name) !== found.lastIndexOf(name)) issues.push(job + " repeats " + name);
+    }
+    for (const name of names) if (!found.includes(name)) issues.push(job + " missing " + name);
+  }
+  if (!issues.length) return;
+  const message = "Review aptllm-report.yml (" + issues.join(", ") + "). Preview with aptllm setup --all --dry-run.";
+  if (required) throw Error(message);
+  console.error(message);
+}
 function repositorySetup(root, dryRun) {
   const names = challengeNames(root);
   if (!names.length) throw Error("No challenges found. Create a manifest first.");
@@ -794,6 +833,7 @@ function repositorySetup(root, dryRun) {
   ];
   const content = lines.join("\n") + "\n";
   const before = existing(root, workflow);
+  workflowCoverage(before, names);
   if (!dryRun && before !== undefined && before !== content)
     throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
   if (!dryRun && before === undefined) {
@@ -975,12 +1015,15 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     const publish = endpoint || previousEndpoint;
     const brief =
       "\n## Choose the next experiment\n\nBefore claiming an idea, call `aptllm_brief` with the workspace, project, challenge and benchmark from discovery. Compare the cited trials and check current claims. A follow-up is a suggestion to review. When the recommendation includes `claim`, you can use it with `aptllm_claim` after approval.\n\nIf your PR tests a repository idea, copy the recommendation’s `pullRequestMarker` onto its own line in the PR description, for example `AptLLM-Idea: <64-character idea ID>`. This optional declaration links the PR to the idea. A missing link does not mean nobody tried it.\n";
+    const guided = base.replace("## Your first change", () => localGuide(name) + "\n## Your first change");
     const variants = [
+      guided + history + brief + publish,
       base + history + brief + publish,
       base + history + publish + brief,
       base + publish + history + brief,
     ];
     const known = [
+      guided + history + brief,
       local,
       base,
       base + history,
@@ -1313,12 +1356,40 @@ var trialUsage =
   "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
 var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
+aptllm [--challenge NAME] guide         Print a local contributor guide without writing files
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
-aptllm check --all                     Validate every local challenge\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
+aptllm check --all [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
+function localGuide(name) {
+  const command = "aptllm --challenge " + name;
+  return [
+    "## Compare a local edit",
+    "",
+    "From the repository root, use the CLI with a trusted checkout. No account or upload is required.",
+    "",
+    "Copy this request to your agent.",
+    "",
+    "> Read the contributor instructions and `" + join5(folder(name), "aptllm.json").replaceAll("\\", "/") +
+      "`. Explain the objective, editable files, fixed inputs and correctness checks. Inspect the working tree and preserve existing edits. Propose a small change that helps users. Within my permissions, run the project tests and compare against the agreed base. Reject gains that break correctness. Report the base revision, solution hashes, benchmark fingerprint, changed inputs, scores, regressions and limitations. Leave the change local for review.",
+    "",
+    "Check the manifest first. After editing, preview the comparison. Existing unstaged edits count too.",
+    "",
+    "```sh",
+    command + " check",
+    command + " compare --base HEAD --dry-run",
+    "```",
+    "",
+    "If `identical` is true, both solutions match. Otherwise review the evaluator, prepare its runtime and run the project tests before measuring. Both sides use the working tree’s evaluator.",
+    "",
+    "```sh",
+    command + " compare --base HEAD --repeat 3 --progress",
+    "```",
+    "",
+  ].join("\n");
+}
 function inspect(name) {
   const root = process.cwd();
   const path = join5(folder(name), "aptllm.json");
@@ -1377,13 +1448,13 @@ function staged(name, raw, config, pin, candidate, fixtures, mode) {
     rmSync2(dir, { recursive: true, force: true });
   }
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress]";
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress] [--dry-run]";
 function compare(root, selected, args) {
   const { values } = parseArgs({
     args,
-    options: { base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --dry-run to inspect solution hashes without executing the evaluator.";
   const repeat = Number(values.repeat ?? 1);
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
@@ -1424,6 +1495,21 @@ function compare(root, selected, args) {
   }).map(([path]) => path);
   if (changedInputs.length)
     console.error("Using current benchmark. Changed or missing at base: " + changedInputs.join(", "));
+  const digest = files => {
+    const hash = createHash("sha256");
+    if (files.length === 1) return hash.update(files[0]).digest("hex");
+    editableFiles(config).forEach((path, i) => hash.update(JSON.stringify([path, files[i].length])).update(files[i]));
+    return hash.digest("hex");
+  };
+  const comparison = {
+    challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    metric: config.metric, direction: config.direction, base,
+    baseSha256: digest(original), workingSha256: digest(candidate),
+  };
+  const identical = comparison.baseSha256 === comparison.workingSha256;
+  if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
+  if (identical && values.progress)
+    console.error("Editable files match the base. Measuring repeatability only.");
   const run = bytes => staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
@@ -1462,18 +1548,8 @@ function compare(root, selected, args) {
     }));
     pairs.push({ base: a, working: b, ...result, criteria });
   }
-  const digest = files => {
-    const hash = createHash("sha256");
-    if (files.length === 1) return hash.update(files[0]).digest("hex");
-    editableFiles(config).forEach((path, i) => hash.update(JSON.stringify([path, files[i].length])).update(files[i]));
-    return hash.digest("hex");
-  };
   if (counts.invalid) process.exitCode = 1;
-  return {
-    challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
-    metric: config.metric, direction: config.direction, base,
-    baseSha256: digest(original), workingSha256: digest(candidate), counts, pairs,
-  };
+  return { ...comparison, counts, pairs };
 }
 function main() {
   const args = process.argv.slice(2);
@@ -1536,9 +1612,23 @@ function main() {
       limited: limited || found.limited,
     };
   }
-  if (["check", "baseline"].includes(command) && !selected && args.length === 1 && args[0] === "--all") {
-    const names = challengeNames(root);
+  const strictWorkflow = command === "check" && args.length === 2 && args[0] === "--all" && args[1] === "--require-workflow";
+  const all = strictWorkflow || (args.length === 1 && args[0] === "--all");
+  const subset = args.length === 2 && args[0] === "--only";
+  if (["check", "baseline"].includes(command) && !selected && (all || subset)) {
+    const available = challengeNames(root);
+    const names = all ? available : args[1].split(",");
     if (!names.length) throw Error("No challenge manifests found");
+    if (new Set(names).size !== names.length || names.some(name => !available.includes(name)))
+      throw Error("Select existing challenge names once each. See aptllm list.");
+    if (all && command === "check") {
+      try {
+        workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), names, strictWorkflow);
+      } catch (error) {
+        if (strictWorkflow) throw error;
+        console.error("Skipped workflow check:", error.message);
+      }
+    }
     const plans = names.map(name => ({ name, ...inspect(name) }));
     if (command === "baseline")
       for (const { spec } of plans) verifyDatasets(spec.evaluate);
@@ -1546,6 +1636,11 @@ function main() {
       evaluate(root, name, spec, benchmark, command, candidate, fixtures));
   }
   if (args.length) throw Error(help);
+  if (command === "guide") {
+    const name = choose(root, selected, "aptllm");
+    inspect(name);
+    return localGuide(name);
+  }
   if (command === "list") return list(root);
   if (!["check", "baseline", "action"].includes(command)) throw Error(help);
   const action = command === "action";

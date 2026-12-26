@@ -1,6 +1,8 @@
 # AptLLM CLI and GitHub Action
 
-Measure a code change against a fixed benchmark locally or in GitHub Actions. You need Node.js 24+, npm and your evaluator's own toolchain. No AptLLM token or platform checkout is needed to measure a result.
+**Measure your change before you commit.** In a project with a trusted benchmark, edit the solution and run `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress`. Replace NAME with a name from `aptllm list`. Both sides run the current evaluator. HEAD supplies the committed solution and the working tree includes unstaged edits. Matching solution hashes mean the measured files are identical. Share the scores, hashes and any changed inputs in your pull request.
+
+Keep benchmark rules, tests and review decisions in your repository. You need Node.js 24+, npm and your evaluator's own toolchain. No AptLLM token or platform checkout is needed to measure a result.
 
 [Validate an existing challenge PR](REVIEW.md) from a clean checkout, including when an agent cannot write to the original repository.
 
@@ -98,6 +100,18 @@ aptllm compare --base HEAD --repeat 2
 - Declare up to 16 dataset objects totaling 8 GiB. A new digest selects a new dataset version. Check streams and verifies each object without running the evaluator. Every evaluation verifies a fresh copy before starting. Budget temporary disk space for the full dataset.
 - The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
 - Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
+
+## Give an agent a local task
+
+Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for a configured challenge. This works with custom CI and manifest-only setup. It leaves your repository, workflows and agent instructions untouched. Maintainers can add a line to their existing contributor guide such as “Run `aptllm --challenge NAME guide` from the repository root before measuring a change.”
+
+Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require a build newer than 0.5.0.
+
+## Selecting checks and reviewing workflow changes
+
+In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
+
+After a rename, `check --all` and `setup --all --dry-run` warn on stderr about stale or missing challenge names in generated repository workflows. Use `aptllm check --all --require-workflow` in CI to require the generated workflow and matching literal challenge lists in both jobs. This checks the generator's layout only. Custom workflows can keep using ordinary checks. Review local changes before updating the file. These options are newer than 0.5.0.
 
 ## Optional GitHub reporting
 
@@ -204,3 +218,7 @@ In a Git checkout, `aptllm scan .` uses Git to list tracked and unignored files 
 `check` warns on stderr if a Rust solution omits the root Rust toolchain file from its inputs. Add the pin explicitly and preinstall the compiler before offline evaluation. This changes the benchmark fingerprint. Compare both versions again under the same pin. The CLI never stages extra files automatically.
 
 The allocation scanner skips common dedicated test filenames. Use tests as correctness guards and confirm that the suggested implementation runs in production.
+
+### Repeated measurements
+
+Every seed must satisfy the declared limits. A passing mean cannot rescue a failed seed. Seeded benchmarks with limits use a new fingerprint. Rerun both sides with the same CLI and Action revision.
