@@ -1360,9 +1360,55 @@ aptllm [--challenge NAME] guide         Print a local contributor guide without 
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
-aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
+aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm check|baseline --group NAME    Select a group from aptllm.project.json\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
+// Presentation hints live outside the measurement and workflow contracts.
+function projectGuide(root, names, required = false) {
+  const path = join(root, "aptllm.project.json");
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat && !required) return {};
+  try {
+    if (!stat?.isFile() || stat.size > 32768) throw Error();
+    const label = z7.string().regex(valid);
+    const line = z7.string().trim().min(1).max(240).regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u);
+    const task = label.refine(name => names.includes(name));
+    const data = z7.strictObject({
+      starter: task.optional(),
+      groups: z7.record(label, z7.array(task).min(1).refine(
+        items => new Set(items).size === items.length,
+      )).optional(),
+      challenges: z7.record(task, z7.strictObject({
+        prerequisites: line.optional(),
+        dataSetup: line.optional(),
+        cost: line.optional(),
+        guide: line.regex(/^[\w. /-]+\.md(#[\w-]+)?$/).optional(),
+      })).optional(),
+    }).parse(JSON.parse(readFileSync(path,"utf8")));
+    for (const hint of Object.values(data.challenges ?? {}))
+      if (hint.guide) checkPath(root, hint.guide.split("#")[0]);
+    return data;
+  } catch {
+    const message = "Check aptllm.project.json (regular file up to 32 KiB, existing challenges, unique group members and local Markdown files).";
+    if (required) throw Error(message);
+    console.error(message);
+    return {};
+  }
+}
+function orientation(root, name, project) {
+  const path = join(folder(name), "aptllm.json");
+  checkPath(root, path);
+  const spec = configSchema.parse(JSON.parse(readFileSync(join(root,path),"utf8")));
+  return {
+    name,
+    ...project.challenges?.[name],
+    editable: editableFiles(spec),
+    command: Array.isArray(spec.evaluate) ? spec.evaluate : spec.evaluate.command,
+    cwd: spec.evaluate.cwd ?? ".",
+    compare: "aptllm --challenge " + name + " compare --base HEAD --dry-run",
+    readiness: "Runtime and data availability unchecked",
+  };
+}
 function localGuide(name) {
   const command = "aptllm --challenge " + name;
   return [
@@ -1604,7 +1650,17 @@ function main() {
     const proposed = opportunities(dir, sizes);
     const found = benchmarks(dir, sizes);
     const names = challengeNames(dir);
+    const project = projectGuide(dir, names);
+    let starter;
+    if (project.starter) {
+      try {
+        starter = orientation(dir, project.starter, project);
+      } catch {
+        console.error("Check the starter manifest with aptllm --challenge " + project.starter + " check.");
+      }
+    }
     return {
+      starter, groups: project.groups,
       files: sizes.size,
       ...(!names.length && {
         next: 'Review or write an evaluator that prints only JSON like {"score":7}. Run aptllm try --help to test it before setup.',
@@ -1638,10 +1694,16 @@ function main() {
     reporting = scopes?.[0].split(",");
   }
   const all = checkAll || (args.length === 1 && args[0] === "--all");
-  const subset = args.length === 2 && args[0] === "--only";
+  const grouped = args.length === 2 && args[0] === "--group";
+  const subset = grouped || (args.length === 2 && args[0] === "--only");
   if (["check", "baseline"].includes(command) && !selected && (all || subset)) {
     const available = challengeNames(root);
-    const names = all ? available : args[1].split(",");
+    let names = all ? available : args[1].split(",");
+    if (grouped) {
+      const { groups } = projectGuide(root, available, true);
+      if (!groups || !Object.hasOwn(groups, args[1])) throw Error("Unknown group. Run aptllm scan .");
+      names = groups[args[1]];
+    }
     if (!names.length) throw Error("No challenge manifests found");
     if (new Set(names).size !== names.length || names.some(name => !available.includes(name)))
       throw Error("Select existing challenge names once each. See aptllm list.");
@@ -1664,9 +1726,19 @@ function main() {
   }
   if (args.length) throw Error(help);
   if (command === "guide") {
-    const name = choose(root, selected, "aptllm");
+    const project = projectGuide(root, challengeNames(root));
+    const name = choose(root, selected ?? project.starter, "aptllm");
     inspect(name);
-    return localGuide(name);
+    if (name !== project.starter && !project.challenges?.[name]) return localGuide(name);
+    const details = orientation(root, name, project);
+    return [
+      "## " + name + " · repository guidance",
+      "Review these details before running any command. Runtime and data availability unchecked.",
+      "",
+      ...Object.entries(details).filter(([key]) => !["name","readiness","compare"].includes(key))
+        .map(([key,value]) => "    " + key + " = " + JSON.stringify(value)),
+      "", localGuide(name),
+    ].join("\n");
   }
   if (command === "list") return list(root);
   if (!["check", "baseline", "action"].includes(command)) throw Error(help);

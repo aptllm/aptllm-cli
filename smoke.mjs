@@ -136,6 +136,40 @@ try {
   assert.throws(()=>local("check","--only","cost,missing"));
   assert.throws(()=>local("baseline","--only","cost,cost"));
   assert.deepEqual(JSON.parse(local("baseline","--all")).map(x=>x.score),[9,9]);
+  const guidance = join(project,"aptllm.project.json");
+  const beforeHints = local("check","--all");
+  writeFileSync(join(project,"CONTRIBUTING.md"),"## Install");
+  const hints = {
+    starter:"cost", groups:{quick:["cost"],full:["default","cost"]},
+    challenges:{
+      cost:{guide:"CONTRIBUTING.md#install", prerequisites:"Node 24", dataSetup:"No download", cost:"Seconds"},
+      default:{guide:"CONTRIBUTING.md", dataSetup:"Review dependencies"},
+    },
+  };
+  writeFileSync(guidance,JSON.stringify(hints));
+  const scan = JSON.parse(local("scan","."));
+  assert.equal(scan.starter.name,"cost");
+  assert.deepEqual(scan.starter.editable,[src]);
+  assert.deepEqual(scan.starter.command,JSON.parse(command));
+  assert.match(scan.starter.compare,/--challenge cost compare/);
+  assert.deepEqual(scan.groups,hints.groups);
+  assert.match(local("guide"),/CONTRIBUTING.md#install/);
+  assert.match(local("--challenge","default","guide"),/Review dependencies/);
+  assert.equal(local("check","--all"),beforeHints);
+  assert.deepEqual(JSON.parse(local("check","--group","quick")).map(x=>x.challenge),["cost"]);
+  assert.deepEqual(JSON.parse(local("baseline","--group","full")).map(x=>x.score),[9,9]);
+  assert.throws(()=>local("baseline","--group","unknown"),/Unknown group/);
+  for (const bad of [{starter:"missing"},{groups:{quick:["cost","cost"]}},
+      {challenges:{cost:{guide:"../outside.md"}}},{starter:"cost",command:"node"}]) {
+    writeFileSync(guidance,JSON.stringify(bad));
+    assert.throws(()=>local("check","--group","quick"),/aptllm.project.json/);
+    assert.equal(local("check","--all"),beforeHints);
+    assert.equal(JSON.parse(local("scan")).starter,undefined);
+  }
+  rmSync(guidance);
+  symlinkSync("CONTRIBUTING.md",guidance);
+  assert.throws(()=>local("check","--group","quick"),/aptllm.project.json/);
+  rmSync(guidance);
   assert.throws(()=>local(...named,"--include","../outside"),/repository-relative/);
   assert.throws(()=>local(...named,"--include","missing"),/No tracked files/);
   assert.throws(()=>local("--challenge","cost","baseline","--all"));

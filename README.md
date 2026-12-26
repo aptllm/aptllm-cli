@@ -230,3 +230,27 @@ The allocation scanner skips common dedicated test filenames. Use tests as corre
 ### Repeated measurements
 
 Every seed must satisfy the declared limits. A passing mean cannot rescue a failed seed. Seeded benchmarks with limits use a new fingerprint. Rerun both sides with the same CLI and Action revision.
+
+## Help contributors choose a first benchmark
+
+In development builds, an optional root `aptllm.project.json` can recommend a starter, group challenges and point to project instructions. Use existing challenge names and repository-relative Markdown paths.
+
+```json
+{
+  "starter": "quality",
+  "groups": { "quick": ["quality"], "full": ["quality", "coverage"] },
+  "challenges": {
+    "quality": {
+      "guide": "CONTRIBUTING.md#first-run",
+      "prerequisites": "Node.js 24",
+      "dataSetup": "No additional download",
+      "cost": "About ten seconds"
+    },
+    "coverage": { "guide": "CONTRIBUTING.md#prepare-corpus" }
+  }
+}
+```
+
+`aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
+
+Run `aptllm check --group quick` or `aptllm baseline --group full` to select a group. Names must be distinct within each group. The file is limited to 32 KiB and cannot be a symlink. Guidance leaves fingerprints, `--all` validation, workflow coverage and publication settings unchanged.
