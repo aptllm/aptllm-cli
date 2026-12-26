@@ -910,7 +910,30 @@ function ensure(value, message, status = 400) {
 // onboard
 var skip =
   /^(node_modules|vendor|target|build|dist|out|coverage|challenges|generated|__pycache__|deriveddata|pods|venv|tmp|temp|secrets?|credentials?)$/i;
-function inventory(root) {
+function checkoutPaths(root) {
+  for (let dir = root; !existsSync2(join4(dir, ".git")); dir = dirname(dir)) {
+    if (dirname(dir) === dir) return null;
+  }
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  );
+  const result = spawnSync("git", [
+    "--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files",
+    "--cached", "--others", "--exclude-standard", "-z", "--", ".",
+  ], { cwd: root, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || result.status !== 0)
+    throw Error("Cannot list checkout files. Check Git installation, repository access and the 16 MiB path limit.");
+  const paths = new Set();
+  for (const file of result.stdout.split("\0")) {
+    if (!file) continue;
+    paths.add(file);
+    for (let dir = posix.dirname(file); dir !== "." && !paths.has(dir); dir = posix.dirname(dir))
+      paths.add(dir);
+  }
+  return paths;
+}
+function inventory(root, includeIgnored) {
+  const allowed = includeIgnored ? null : checkoutPaths(root);
   const parent = join4(root, "challenges");
   if (existsSync2(parent))
     ensure(
@@ -928,6 +951,7 @@ function inventory(root) {
     for (const entry of readdirSync3(join4(root, prefix), {
       withFileTypes: true,
     }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (allowed && !allowed.has(prefix + entry.name)) continue;
       if (++visited > 8000) {
         limited = true;
         return;
@@ -1105,7 +1129,7 @@ function measure(data, result) {
 // main
 var trialUsage =
   "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]";
-var help = `aptllm scan [PATH]                     Find challenges and benchmark files without executing code
+var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm [--challenge NAME] setup --help Preview or install GitHub tooling
@@ -1177,9 +1201,11 @@ function main() {
   if (command === "try") return trial(root, selected ?? "default", args);
   if (command === "setup")
     return setupRepository(root, selected, args, "aptllm");
+  const includeIgnored = command === "scan" && args.includes("--include-ignored");
+  if (includeIgnored) args.splice(args.indexOf("--include-ignored"), 1);
   if (command === "scan" && args.length <= 1) {
     const dir = resolve(args[0] ?? ".");
-    const { sizes, limited } = inventory(dir);
+    const { sizes, limited } = inventory(dir, includeIgnored);
     const proposed = opportunities(dir, sizes);
     const found = benchmarks(dir, sizes);
     const names = challengeNames(dir);
@@ -1309,7 +1335,7 @@ try {
   console.error(
     "aptllm: " +
       (error instanceof Error ? error.message : String(error)).replace(
-        /[\r\n]+/g,
+        /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,
         " ",
       ),
   );

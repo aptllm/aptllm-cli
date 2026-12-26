@@ -83,6 +83,10 @@ A successful run returns 7. Change the number and repeat to see the effect. Revi
 
 AptLLM code is available under either the [MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE), at your option. Bundled Zod code retains its [MIT notice](ZOD-LICENSE).
 
+## Scan scope
+
+In a Git checkout, `aptllm scan .` uses Git to list tracked and unignored files for benchmark suggestions. Use `aptllm scan . --include-ignored` to include ignored files in local discovery. Outside a checkout the scanner walks the directory directly. Size, depth, sensitive filename and symlink exclusions still apply. Installed challenges are listed separately.
+
 ## Rust toolchains and scan results
 
 On main, `check` warns on stderr if a Rust solution omits the root Rust toolchain file from its inputs. Add the pin explicitly and preinstall the compiler before offline evaluation. This changes the benchmark fingerprint. Compare both versions again under the same pin. The CLI never stages extra files automatically.
