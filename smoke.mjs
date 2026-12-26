@@ -69,6 +69,21 @@ try {
     "--no-fund",
     file(pack.filename),
   ]);
+  // Verify what a consumer actually receives, including every install command.
+  const installed = file("node_modules/@aptllm/cli");
+  const { version } = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+  const guide = readFileSync(join(installed, "README.md"), "utf8");
+  assert.equal(pack.filename, `aptllm-cli-${version}.tgz`);
+  assert.deepEqual(
+    guide.match(/https:\/\/github\.com\/aptllm\/aptllm-cli\/releases\/download\/v[\w.+-]+/g),
+    [`https://github.com/aptllm/aptllm-cli/releases/download/v${version}`],
+    "Packed README release URL must match the installed version",
+  );
+  assert.deepEqual(
+    guide.match(/aptllm-cli-[\w.+-]+\.tgz/g),
+    [pack.filename, pack.filename],
+    "Packed README download and install must both use the current tarball",
+  );
   const cli = (...args) =>
     run(file("node_modules/.bin/aptllm"), args, {
       GITHUB_OUTPUT: file("unexpected"),
