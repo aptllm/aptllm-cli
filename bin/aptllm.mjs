@@ -539,6 +539,25 @@ var file = z7
         .split("/")
         .some((p) => ["", ".", "..", ".git", ".aptllm", ".nest"].includes(p)),
   );
+const argv = z7.array(z7.string()).min(1).refine(
+  args => !!args[0]?.trim() && args.every(arg => !arg.includes("\0")),
+  "Expected an executable followed by literal arguments",
+);
+const execution = z7.strictObject({
+  command: argv,
+  cwd: file.optional(),
+  editable: z7.array(file).min(1).max(15).optional(),
+  env: z7.record(
+    z7.string().regex(/^[A-Z_][A-Z0-9_]*$/).refine(key =>
+      !/^(?:APTLLM_|GITHUB_|RUNNER_|LD_|DYLD_|NODE_|PATH$|HOME$|TMPDIR$|SYSTEMROOT$)/.test(key)),
+    z7.string().max(4096).refine(value => !value.includes("\0")),
+  ).optional(),
+  datasets: z7.array(z7.strictObject({
+    path: file,
+    bytes: z7.number().int().positive().max(8589934592),
+    sha256: z7.string().regex(/^[a-f0-9]{64}$/),
+  })).min(1).max(16).optional(),
+});
 var configSchema = z7.object({
   subjects: subjectsSchema.optional(),
   receiptSchema: receiptSchema.optional(),
@@ -551,10 +570,7 @@ var configSchema = z7.object({
   solution: file,
   inputs: z7.array(file).max(64),
   direction: z7.enum(["max", "min"]),
-  evaluate: z7.array(z7.string()).min(1).refine(
-    args => !!args[0]?.trim() && args.every(arg => !arg.includes("\0")),
-    "Expected an executable followed by literal arguments",
-  ),
+  evaluate: z7.union([argv, execution]),
   timeoutMs: z7.number().int().positive(),
   ideas: z7.array(text2).max(32).optional(),
 });
@@ -606,15 +622,35 @@ function existing(root, path) {
     if (!stat.isDirectory()) throw Error("Expected directory: " + current);
   }
 }
+function editableFiles(config) {
+  return [config.solution, ...(config.evaluate.editable ?? [])];
+}
 function inspectChallenge(root, raw) {
   const config = configSchema.parse(JSON.parse(raw));
-  const paths = [config.solution, ...config.inputs];
+  if (!Array.isArray(config.evaluate)) {
+    const profile = config.evaluate;
+    if (config.volunteer) throw Error("Volunteer scoring requires an array command");
+    if (profile.env) profile.env = Object.fromEntries(Object.entries(profile.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    const datasets = profile.datasets ?? [];
+    if (datasets.reduce((n, item) => n + item.bytes, 0) > 8589934592)
+      throw Error("Datasets exceed 8 GiB");
+    const destinations = [config.solution, ...profile.editable ?? [], ...config.inputs, ...datasets.map(item => item.path)];
+    const keys = destinations.map(path => path.toLowerCase());
+    if (keys.some((key, i) => keys.some((other, j) => i !== j && (key === other || key.startsWith(other + "/")))))
+      throw Error("Each file should appear once with a distinct destination");
+    if (profile.cwd && !destinations.some(path => path.startsWith(profile.cwd + "/")))
+      throw Error("Working directory must contain a staged file");
+  }
+  const paths = [...editableFiles(config), ...config.inputs];
   if (new Set(paths).size !== paths.length)
     throw Error("Each file should appear once");
   for (const path of paths) checkPath(root, path);
-  const candidate = readFileSync3(join3(root, config.solution));
-  if (candidate.length > 262144 || candidate.includes(0))
-    throw Error("Expected a text solution up to 256 KiB");
+  const candidate = editableFiles(config).map(path => {
+    if (lstatSync(join3(root, path)).size > 262144) throw Error("Expected a text solution up to 256 KiB");
+    const bytes = readFileSync3(join3(root, path));
+    if (bytes.length > 262144 || bytes.includes(0)) throw Error("Expected a text solution up to 256 KiB");
+    return bytes;
+  });
   let total = Buffer.byteLength(raw);
   const fixtures = config.inputs.map((path) => {
     const bytes = readFileSync3(join3(root, path));
@@ -685,6 +721,8 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
+  if (specs.some(spec => !Array.isArray(spec.evaluate)))
+    throw Error("The pinned reporting Action cannot run execution profiles. Use local baseline or compare.");
   const workflow = ".github/workflows/aptllm-report.yml";
   const pin = "62656599d2a9bfb2fe5ebc21291e5e3f17d87562";
   const lines = [
@@ -835,6 +873,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
+  if (!manifestOnly && !Array.isArray(config.evaluate)) throw Error("Execution profiles require --manifest-only");
   if (!manifestOnly) {
     const workflow = ".github/workflows/aptllm-report.yml";
     const previous = existing(root, workflow);
@@ -1283,11 +1322,11 @@ function inspect(name) {
   const root = process.cwd();
   const path = join5(folder(name), "aptllm.json");
   checkPath(root, path);
-  const { config: spec, pin: benchmark } = inspectChallenge(
+  const { config: spec, pin: benchmark, candidate, fixtures } = inspectChallenge(
     root,
     readFileSync5(path, "utf8"),
   );
-  return { spec, benchmark };
+  return { spec, benchmark, candidate, fixtures };
 }
 function trial(root, name, args) {
   const { values, positionals } = parseArgs2({
@@ -1316,6 +1355,7 @@ Run trusted code in a temporary directory. Include all fixed files. Print only J
   return { ...staged(name, raw, config, pin, candidate, fixtures, "trial"), provisional: true };
 }
 function staged(name, raw, config, pin, candidate, fixtures, mode) {
+  if (!Array.isArray(config.evaluate)) return evaluate(null, name, config, pin, mode, candidate, fixtures);
   const dir = mkdtempSync(join5(tmpdir(), "aptllm-trial-"));
   try {
     let stage = function (path, data) {
@@ -1324,11 +1364,11 @@ function staged(name, raw, config, pin, candidate, fixtures, mode) {
       writeFileSync4(dest, data, { flag: "wx" });
     };
     stage(join5(folder(name), "aptllm.json"), raw);
-    stage(config.solution, candidate);
+    editableFiles(config).forEach((path, i) => stage(path, candidate[i]));
     for (const [path, bytes] of fixtures) stage(path, bytes);
     if (mode === "compare") {
       const snapshot = inspectChallenge(dir, readFileSync(join5(dir, folder(name), "aptllm.json"), "utf8"));
-      if (snapshot.pin !== pin || !snapshot.candidate.equals(candidate))
+      if (snapshot.pin !== pin || snapshot.candidate.some((bytes, i) => !bytes.equals(candidate[i])))
         throw Error("Benchmark or solution changed during staging");
     }
     return evaluate(dir, name, config, pin, mode);
@@ -1362,17 +1402,20 @@ function compare(root, selected, args) {
   const base = git(["rev-parse", "--verify", "--end-of-options", values.base + "^{commit}"],
     "Cannot resolve local base commit. Run from a Git checkout with the requested revision.").toString().trim();
   const fixed = [[manifest, Buffer.from(raw)], ...fixtures];
-  const tree = git(["ls-tree", "-z", base, "--", config.solution, ...fixed.map(([path]) => path)],
+  const tree = git(["ls-tree", "-z", base, "--", ...editableFiles(config), ...fixed.map(([path]) => path)],
     "Cannot inspect base files").toString().split("\0");
   const blobs = new Map();
   for (const entry of tree) {
     const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/.exec(entry);
     if (match) blobs.set(match[2], match[1]);
   }
-  const blob = blobs.get(config.solution);
-  if (!blob) throw Error("Missing regular solution file at base: " + config.solution);
-  const original = git(["cat-file", "blob", blob], "Cannot read base solution (limit 256 KiB)", 262144);
-  if (original.length > 262144 || original.includes(0)) throw Error("Expected a text base solution up to 256 KiB");
+  const original = editableFiles(config).map(path => {
+    const blob = blobs.get(path);
+    if (!blob) throw Error("Missing regular solution file at base: " + path);
+    const bytes = git(["cat-file", "blob", blob], "Cannot read base solution (limit 256 KiB)", 262144);
+    if (bytes.length > 262144 || bytes.includes(0)) throw Error("Expected a text base solution up to 256 KiB");
+    return bytes;
+  });
   const changedInputs = fixed.filter(([path, bytes]) => {
     const id = createHash(base.length === 64 ? "sha256" : "sha1")
       .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
@@ -1418,7 +1461,12 @@ function compare(root, selected, args) {
     }));
     pairs.push({ base: a, working: b, ...result, criteria });
   }
-  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  const digest = files => {
+    const hash = createHash("sha256");
+    if (files.length === 1) return hash.update(files[0]).digest("hex");
+    editableFiles(config).forEach((path, i) => hash.update(JSON.stringify([path, files[i].length])).update(files[i]));
+    return hash.digest("hex");
+  };
   if (counts.invalid) process.exitCode = 1;
   return {
     challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
@@ -1447,13 +1495,13 @@ function main() {
     schema.title = "AptLLM challenge";
     schema.description = "Paths are relative to the repository root. Run aptllm check for file and scoring constraints.";
     Object.assign(schema.properties.solution, {
-      description: "The one editable text file. All other declared files remain fixed.",
+      description: "Primary editable text file. Declare additional paths in evaluate.editable.",
     });
     Object.assign(schema.properties.inputs, {
       description: "Files staged beside the solution with their original directory structure.",
       uniqueItems: true,
     });
-    schema.properties.evaluate.description = "Executable and literal arguments. Runs in the staged root and prints a JSON result.";
+    schema.properties.evaluate.description = "Literal argv or a staged execution profile. Command prints a JSON result.";
     schema.properties.timeoutMs.description = "Evaluator timeout in milliseconds.";
     schema.properties.direction.description = "Use min for lower scores or max for higher scores.";
     return schema;
@@ -1491,7 +1539,10 @@ function main() {
     const names = challengeNames(root);
     if (!names.length) throw Error("No challenge manifests found");
     const plans = names.map(name => ({ name, ...inspect(name) }));
-    return plans.map(({ name, spec, benchmark }) => evaluate(root, name, spec, benchmark, command));
+    if (command === "baseline")
+      for (const { spec } of plans) verifyDatasets(spec.evaluate);
+    return plans.map(({ name, spec, benchmark, candidate, fixtures }) =>
+      evaluate(root, name, spec, benchmark, command, candidate, fixtures));
   }
   if (args.length) throw Error(help);
   if (command === "list") return list(root);
@@ -1500,23 +1551,97 @@ function main() {
   const name = action
     ? (process.env.INPUT_CHALLENGE ?? "default")
     : choose(root, selected, "aptllm");
-  const { spec, benchmark } = inspect(name);
+  const { spec, benchmark, candidate, fixtures } = inspect(name);
   return evaluate(
     root,
     name,
     spec,
     benchmark,
-    action ? "action" : command === "check" ? "check" : "baseline",
+    action ? "action" : command === "check" ? "check" : "baseline", candidate, fixtures,
   );
 }
-function evaluate(root, name, spec, benchmark, mode) {
+import { openSync, readSync, closeSync, writeSync, fstatSync, constants } from "node:fs";
+import { isAbsolute } from "node:path";
+
+// The caller selects a flat cache. A manifest can only request a SHA-256
+// object, never a URL or an arbitrary host path. Hash the exact bytes staged.
+function verifyDatasets(profile, dir) {
+  for (const { path, sha256, bytes } of profile.datasets ?? []) {
+    const cache = process.env.APTLLM_DATA_DIR;
+    const hint = "Set APTLLM_DATA_DIR to an absolute cache directory and place " +
+      bytes + " bytes for " + path + " in a regular file named " + sha256;
+    if (!cache || !isAbsolute(cache)) throw Error(hint);
+    const source = join(cache, sha256);
+    const stat = lstatSync(source, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size !== bytes) throw Error(hint);
+    const input = openSync(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let output;
+    try {
+      const opened = fstatSync(input);
+      if (!opened.isFile() || opened.size !== bytes || opened.ino !== stat.ino || opened.dev !== stat.dev)
+        throw Error(hint);
+      if (dir) {
+        const target = join(dir, path);
+        mkdirSync4(dirname2(target), { recursive: true });
+        output = openSync(target, "wx", 0o600);
+      }
+      const hash = createHash("sha256");
+      const chunk = Buffer.alloc(1024 * 1024);
+      let total = 0;
+      while (total <= bytes) {
+        const n = readSync(input, chunk, 0, Math.min(chunk.length, bytes - total + 1), null);
+        if (!n) break;
+        total += n;
+        hash.update(chunk.subarray(0, n));
+        if (output !== undefined && writeSync(output, chunk, 0, n) !== n)
+          throw Error("Incomplete dataset write");
+      }
+      if (total !== bytes || hash.digest("hex") !== sha256)
+        throw Error("Dataset SHA-256 mismatch for " + path + ". " + hint);
+    } finally {
+      closeSync(input);
+      if (output !== undefined) closeSync(output);
+    }
+  }
+}
+
+function executeProfile(spec, env, candidate, fixtures) {
+  const profile = spec.evaluate;
+  const dir = mkdtempSync(join(tmpdir(), "aptllm-profile-"));
+  try {
+    function stage(path, bytes) {
+      const dest = join(dir, path);
+      mkdirSync4(dirname2(dest), { recursive: true });
+      writeFileSync4(dest, bytes, { flag: "wx" });
+    }
+    editableFiles(spec).forEach((path, i) => stage(path, candidate[i]));
+    for (const [path, bytes] of fixtures) stage(path, bytes);
+    verifyDatasets(profile, dir);
+    const [program, ...args] = profile.command;
+    return spawnSync(program, args, {
+      cwd: join(dir, profile.cwd ?? "."),
+      encoding: "utf8", env: { ...env, ...profile.env }, input: "",
+      timeout: spec.timeoutMs, killSignal: "SIGKILL", maxBuffer: 1048576,
+    });
+  } finally {
+    rmSync2(dir, { recursive: true, force: true });
+  }
+}
+
+function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
   const info = {
     challenge: name,
     benchmark,
     direction: spec.direction,
     metric: spec.metric,
   };
+  if (!Array.isArray(spec.evaluate)) {
+    info.editable = editableFiles(spec);
+    info.cwd = spec.evaluate.cwd ?? ".";
+    info.datasets = spec.evaluate.datasets ?? [];
+  }
   if (mode === "check") {
+    verifyDatasets(spec.evaluate);
     if (spec.solution.endsWith(".rs")) {
       for (const pin of ["rust-toolchain.toml", "rust-toolchain"]) {
         if (!existsSync(join(root, pin))) continue;
@@ -1546,7 +1671,7 @@ function evaluate(root, name, spec, benchmark, mode) {
     "SystemRoot",
   ])
     if (process.env[key]) env[key] = process.env[key];
-  const child = spawnSync(
+  const child = !Array.isArray(spec.evaluate) ? executeProfile(spec, env, candidate, fixtures) : spawnSync(
     process.execPath,
     [fileURLToPath(new URL("../kit/run.mjs", import.meta.url))],
     { cwd: root, encoding: "utf8", env, timeout: spec.timeoutMs + 5000 },
@@ -1559,6 +1684,8 @@ function evaluate(root, name, spec, benchmark, mode) {
         : child.stderr.slice(-1500),
     );
   const result = submission.shape.result.parse(JSON.parse(child.stdout));
+  if (Buffer.byteLength(JSON.stringify(result)) > 65536)
+    throw Error("Result exceeds report limit");
   const outcome = measure(spec, result);
   if (mode === "compare") return outcome;
   if (outcome.score === null) throw Error(outcome.error);

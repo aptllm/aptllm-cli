@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -83,7 +84,7 @@ try {
   assert(schema.required.includes("evaluate"));
   assert.equal(schema.properties.inputs.maxItems,64);
   assert.equal(schema.properties.inputs.uniqueItems,true);
-  assert.equal(schema.properties.evaluate.type,"array");
+  assert.equal(schema.properties.evaluate.anyOf[0].type,"array");
   const src = "packages/routing/planner.dsl";
   const data = "packages/routing/fixtures";
   writeFileSync(join(project,src),"4");
@@ -122,6 +123,68 @@ try {
   symlinkSync("peak.csv",join(project,data,"alias.csv"));
   run("git",["add",data+"/alias.csv"],{},project);
   assert.throws(()=>local(...named,"--dry-run"),/Symlinks/);
+  // Compare a complete editable set in a nested package, using an offline
+  // dataset larger than the ordinary fixed-input limit.
+  {
+    const cacheDir = file("objects");
+    mkdirSync(cacheDir);
+    const corpus = Buffer.alloc(1048577, 7);
+    const sha = createHash("sha256").update(corpus).digest("hex");
+    const dataset = { path: data + "/large.bin", bytes: corpus.length, sha256: sha };
+    const evaluate = {
+      command: ["node", "-e", `
+        const fs = require("node:fs");
+        if (process.env.APTLLM_DATA_DIR || process.env.GITHUB_TOKEN) throw Error("Inherited host state");
+        const score = Number(fs.readFileSync("planner.dsl")) + Number(fs.readFileSync("second")) +
+          Number(process.env.BONUS) + fs.readFileSync("fixtures/large.bin")[0];
+        fs.writeFileSync("fixtures/large.bin","isolated");
+        console.log(JSON.stringify({ score }));
+      `],
+      cwd: "packages/routing", env: { BONUS: "2" },
+      editable: ["packages/routing/second"], datasets: [dataset],
+    };
+    const configure = profile => writeFileSync(join(project,"aptllm.json"),JSON.stringify({...fixed,evaluate:profile}));
+    configure(evaluate);
+    writeFileSync(join(project,evaluate.editable[0]),"3");
+    const profiled = (...args) => run(file("node_modules/.bin/aptllm"),args,
+      { APTLLM_DATA_DIR: cacheDir, GITHUB_TOKEN: "secret" }, project);
+    const single = (...args) => profiled("--challenge","default",...args);
+    assert.throws(()=>single("check"),/APTLLM_DATA_DIR/);
+    writeFileSync(join(cacheDir,sha),corpus);
+    const pin = JSON.parse(single("check")).benchmark;
+    assert.equal(JSON.parse(single("baseline")).score,16);
+    run(process.execPath,[join(pkg,"action.mjs")],
+      { APTLLM_DATA_DIR: cacheDir, GITHUB_OUTPUT: file("profile-result"), INPUT_CHALLENGE: "default" }, project);
+    assert(readFileSync(file("profile-result"), "utf8").includes("score=16\nbenchmark=" + pin + "\n"));
+    assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
+    assert.throws(()=>profiled("setup","--all"),/pinned reporting Action/);
+    run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
+    run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
+      "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
+    writeFileSync(join(project,src),"9");
+    writeFileSync(join(project,evaluate.editable[0]),"6");
+    const result = JSON.parse(single("compare","--base","HEAD","--repeat","2"));
+    assert.equal(result.benchmark,pin);
+    assert.deepEqual(result.pairs.map(p=>[p.base.score,p.working.score]),[[16,24],[16,24]]);
+    assert.notEqual(result.baseSha256,result.workingSha256);
+    configure({...evaluate,env:{BONUS:"3"}});
+    assert.notEqual(JSON.parse(single("check")).benchmark,pin);
+    configure(evaluate);
+    corpus[0]++;
+    writeFileSync(join(cacheDir,sha),corpus);
+    for (const args of [["check"],["baseline"],["compare","--base","HEAD"]])
+      assert.throws(()=>single(...args),/SHA-256 mismatch/);
+    const updated = createHash("sha256").update(corpus).digest("hex");
+    writeFileSync(join(cacheDir,updated),corpus);
+    configure({...evaluate,datasets:[{...dataset,sha256:updated}]});
+    assert.notEqual(JSON.parse(single("check")).benchmark,pin);
+    for (const invalid of [{cwd:"../escape"},{editable:[src]},{env:{PATH:"."}},
+        {datasets:[{...dataset,path:src}]},{datasets:[{...dataset,path:"../cache"}]},
+        {editable:[data+"/alias.csv"]},{unknown:true}]) {
+      configure({...evaluate,...invalid});
+      assert.throws(()=>single("check"));
+    }
+  }
   rmSync(project, {recursive:true});
 
   writeFileSync(file("solution.txt"), "7");

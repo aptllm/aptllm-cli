@@ -55,7 +55,51 @@ aptllm setup packages/planner/policy.toml min tools/distance.py data/trips.csv \
 
 For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, excludes the solution, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
 
-The current contract measures one editable text file up to 256 KiB against up to 64 fixed files of at most 1 MiB each. The manifest and fixed files together must fit in 8 MiB. Paths use letters, digits, underscores, spaces, dots, slashes and hyphens. Symlinks and traversal are rejected. A project that needs a full checkout or external data should retain its native verification alongside this focused benchmark.
+The array form measures one editable text file up to 256 KiB against up to 64 fixed files of at most 1 MiB each. The manifest and fixed files together must fit in 8 MiB. Paths use letters, digits, underscores, spaces, dots, slashes and hyphens. Symlinks and traversal are rejected. A project that needs a full checkout should retain its native verification alongside this focused benchmark.
+
+## Multiple editable files and large datasets
+
+Use an object for `evaluate` when a package needs its own working directory, several editable files, literal environment settings or a dataset outside Git. Start with a manifest in a local checkout. For example, this package reads a cached three-byte test fixture containing `abc`.
+
+```json
+{
+  "title": "Reduce route cost",
+  "metric": "Cost",
+  "direction": "min",
+  "solution": "packages/planner/policy.toml",
+  "inputs": ["tools/distance.py", "packages/planner/requirements.lock"],
+  "evaluate": {
+    "command": ["python3", "-I", "../../tools/distance.py", "data/trips.bin"],
+    "cwd": "packages/planner",
+    "editable": ["packages/planner/constraints.toml"],
+    "env": {"OMP_NUM_THREADS": "1"},
+    "datasets": [{
+      "path": "packages/planner/data/trips.bin",
+      "bytes": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }]
+  },
+  "timeoutMs": 30000
+}
+```
+
+Only `command` is required inside the object. All declared paths are repository-relative. The command arguments resolve from `cwd`, which defaults to the staged root. Include your dependency lockfiles in `inputs` and prepare a matching runtime separately. Use `env` for public, literal, uppercase settings. Keep secrets out of the manifest. The benchmark covers the declared settings, editable paths, dataset identities and fixed inputs. It cannot attest to the installed runtime.
+
+Prepare data separately using your project's existing source and license instructions. Store each object under its lowercase SHA-256 in an absolute cache directory outside the checkout. For the example fixture run
+
+```sh
+export APTLLM_DATA_DIR="$(mktemp -d)"
+printf abc > "$APTLLM_DATA_DIR/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+aptllm check
+aptllm baseline
+# Edit policy.toml, constraints.toml or both.
+aptllm compare --base HEAD --repeat 2
+```
+
+- Declare up to 15 extra editable text files, each up to 256 KiB. Compare reads the entire set from the base commit and the working tree. Every path must exist on both sides.
+- Declare up to 16 dataset objects totaling 8 GiB. A new digest selects a new dataset version. Check streams and verifies each object without running the evaluator. Every evaluation verifies a fresh copy before starting. Budget temporary disk space for the full dataset.
+- The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
+- This format requires the development CLI and updated hosted discovery. Until both ship, keep profiles off connected default branches. Generated workflows still pin an older Action, so setup refuses to generate them for profiles. Use the development CLI in an existing trusted job with a prepared cache. The single-file volunteer runner does not accept profiles.
 
 ## Optional GitHub reporting
 
@@ -101,7 +145,7 @@ Review both versions of the solution and the current evaluator first. With your 
 aptllm --challenge NAME compare --base HEAD --repeat 3
 ```
 
-Use a local commit ID instead of HEAD to compare against an older solution at the same path. Omit `--challenge NAME` for a single challenge. The command reads the Git blob directly and measures the working file including unstaged edits. It leaves the index, refs and checkout alone. No results are uploaded by the CLI.
+Use a local commit ID instead of HEAD to compare against an older solution at the same path. Omit `--challenge NAME` for a single challenge. The command reads Git blobs directly and measures the working files including unstaged edits. It leaves the index, refs and checkout alone. No results are uploaded by the CLI.
 
 Both sides use one snapshot of the **current** manifest and declared inputs. The base can predate the challenge. Review `changedInputs` before drawing conclusions. For independent PR review use a trusted evaluator and [review the change separately](REVIEW.md).
 
