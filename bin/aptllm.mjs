@@ -1360,7 +1360,7 @@ aptllm [--challenge NAME] guide         Print a local contributor guide without 
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
-aptllm check --all [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
+aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
 function localGuide(name) {
@@ -1549,7 +1549,16 @@ function compare(root, selected, args) {
     pairs.push({ base: a, working: b, ...result, criteria });
   }
   if (counts.invalid) process.exitCode = 1;
-  return { ...comparison, counts, pairs };
+  const regressedCriteria = [];
+  for (const [index, pair] of pairs.entries()) {
+    if (pair.verdict !== "improved") continue;
+    const names = pair.criteria?.filter(c => c.verdict === "regressed").map(c => c.name);
+    if (names?.length) {
+      regressedCriteria.push({ pair: index + 1, names });
+      console.error("Pair " + (index + 1) + " improved overall. Review regressions in " + names.join(", ") + ".");
+    }
+  }
+  return { ...comparison, counts, pairs, regressedCriteria };
 }
 function main() {
   const args = process.argv.slice(2);
@@ -1612,8 +1621,23 @@ function main() {
       limited: limited || found.limited,
     };
   }
-  const strictWorkflow = command === "check" && args.length === 2 && args[0] === "--all" && args[1] === "--require-workflow";
-  const all = strictWorkflow || (args.length === 1 && args[0] === "--all");
+  let strictWorkflow = false;
+  let reporting;
+  const checkAll = command === "check" && !selected && args[0] === "--all";
+  if (checkAll) {
+    const { values } = parseArgs({
+      args: args.slice(1),
+      options: {
+        "require-workflow": { type: "boolean" },
+        "report-only": { type: "string", multiple: true },
+      },
+    });
+    strictWorkflow = !!values["require-workflow"];
+    const scopes = values["report-only"];
+    if (scopes?.length > 1) throw Error("Specify --report-only once");
+    reporting = scopes?.[0].split(",");
+  }
+  const all = checkAll || (args.length === 1 && args[0] === "--all");
   const subset = args.length === 2 && args[0] === "--only";
   if (["check", "baseline"].includes(command) && !selected && (all || subset)) {
     const available = challengeNames(root);
@@ -1622,8 +1646,11 @@ function main() {
     if (new Set(names).size !== names.length || names.some(name => !available.includes(name)))
       throw Error("Select existing challenge names once each. See aptllm list.");
     if (all && command === "check") {
+      if (reporting && (new Set(reporting).size !== reporting.length ||
+          reporting.some(name => !available.includes(name))))
+        throw Error("Select existing reporting challenges once each. See aptllm list.");
       try {
-        workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), names, strictWorkflow);
+        workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), reporting ?? names, strictWorkflow);
       } catch (error) {
         if (strictWorkflow) throw error;
         console.error("Skipped workflow check:", error.message);

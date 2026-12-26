@@ -69,6 +69,21 @@ try {
     "--no-fund",
     file(pack.filename),
   ]);
+  // Verify what a consumer actually receives, including every install command.
+  const installed = file("node_modules/@aptllm/cli");
+  const { version } = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+  const guide = readFileSync(join(installed, "README.md"), "utf8");
+  assert.equal(pack.filename, `aptllm-cli-${version}.tgz`);
+  assert.deepEqual(
+    guide.match(/https:\/\/github\.com\/aptllm\/aptllm-cli\/releases\/download\/v[\w.+-]+/g),
+    [`https://github.com/aptllm/aptllm-cli/releases/download/v${version}`],
+    "Packed README release URL must match the installed version",
+  );
+  assert.deepEqual(
+    guide.match(/aptllm-cli-[\w.+-]+\.tgz/g),
+    [pack.filename, pack.filename],
+    "Packed README download and install must both use the current tarball",
+  );
   const cli = (...args) =>
     run(file("node_modules/.bin/aptllm"), args, {
       GITHUB_OUTPUT: file("unexpected"),
@@ -414,6 +429,7 @@ try {
     "console.log(JSON.stringify(" + JSON.stringify({ samples }) + "))",
   );
   assert.equal(JSON.parse(cli("baseline")).score, 2);
+  assert.deepEqual(JSON.parse(cli("compare","--base","HEAD")).regressedCriteria, []);
   spec.criteria[0].min = 1.5;
   writeFileSync(manifest, JSON.stringify(spec));
   assert.throws(() => cli("baseline"), /seed 1: Outside limits/);
@@ -424,6 +440,7 @@ try {
   assert.throws(() => cli("compare", "--base", "HEAD"), (err) => {
     const report = JSON.parse(err.stdout);
     assert.equal(report.counts.invalid, 1);
+    assert.deepEqual(report.regressedCriteria, []);
     assert.equal(report.pairs[0].delta, null);
     assert.equal(report.pairs[0].criteria[1].verdict, "tied");
     assert.match(report.pairs[0].working.error, /Outside limits/);
@@ -431,6 +448,28 @@ try {
   });
   assert.throws(() => action(), /Outside limits/);
   assert.equal(readFileSync(output, "utf8"), reported);
+  const mixedSpec = {
+    ...spec, seeds: undefined, direction: "max",
+    criteria: [
+      { name: "hits", direction: "max", weight: 2 },
+      { name: "loss", direction: "min", weight: 1 },
+      { name: "coverage", direction: "max", weight: 0 },
+      { name: "stable", direction: "min", weight: 0 },
+    ],
+  };
+  writeFileSync(manifest, JSON.stringify(mixedSpec));
+  writeFileSync(file("evaluate.mjs"), `
+    import { readFileSync } from "node:fs";
+    const hits = Number(readFileSync("solution.txt"));
+    console.log(JSON.stringify({metrics:{hits, loss:hits, coverage:10-hits, stable:1}}));
+  `);
+  const mixed = spawnSync(file("node_modules/.bin/aptllm"),
+    ["compare","--base","HEAD","--repeat","3"], {cwd, encoding:"utf8"});
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.match(mixed.stderr, /Review regressions in loss, coverage/);
+  assert.equal(JSON.parse(mixed.stdout).counts.improved, 3);
+  assert.deepEqual(JSON.parse(mixed.stdout).regressedCriteria,
+    [1,2,3].map(pair => ({ pair, names: ["loss","coverage"] })));
   symlinkSync("solution.txt", file("link.txt"));
   spec.solution = "link.txt";
   writeFileSync(manifest, JSON.stringify(spec));
@@ -460,6 +499,26 @@ try {
   assert(!generated.includes("pull_request"));
   assert.match(cli("setup","--all"),/Already configured/);
   cli("check","--all","--require-workflow");
+  const scoped = ["check","--all","--report-only","quality","--require-workflow"];
+  assert.throws(() => cli(...scoped), /evaluate retired second.*report retired second/);
+  for (const scope of ["quality,quality", "retired", ""])
+    assert.throws(() => cli("check","--all","--report-only",scope), /existing reporting/);
+  const subset = generated.replace(/^ *([a-z_]+|APTLLM_CHALLENGE): "second"$/gm, "");
+  writeFileSync(workflow, subset);
+  assert.equal(JSON.parse(cli(...scoped)).length, 2);
+  const advisory = spawnSync(file("node_modules/.bin/aptllm"), scoped.slice(0,-1), {cwd,encoding:"utf8"});
+  assert.equal(advisory.status, 0);
+  assert.equal(advisory.stderr, "");
+  const secondPath = file("challenges/second/aptllm.json");
+  const secondManifest = readFileSync(secondPath);
+  writeFileSync(secondPath, "{}");
+  assert.throws(() => cli(...scoped));
+  writeFileSync(secondPath, secondManifest);
+  assert.throws(() => cli("check","--all","--require-workflow"), /missing second/);
+  writeFileSync(workflow, subset.replace('APTLLM_CHALLENGE: "quality"', 'APTLLM_CHALLENGE: "second"'));
+  assert.throws(() => cli(...scoped), /report retired second.*report missing quality/);
+  writeFileSync(workflow, generated.replace('"second"', '"quality"'));
+  assert.throws(() => cli(...scoped), /evaluate repeats quality/);
   const edited = generated.replaceAll('"second"', '"retired"');
   writeFileSync(workflow,edited);
   cli("--challenge","second","guide");
