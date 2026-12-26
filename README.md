@@ -6,17 +6,17 @@ Measure a code change against a fixed benchmark locally or in GitHub Actions. Yo
 
 ## Challenge format
 
-Version 0.3.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.3.2 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.3.1
-curl -fsSLO "$release/aptllm-cli-0.3.1.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.3.2
+curl -fsSLO "$release/aptllm-cli-0.3.2.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.3.1.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.3.2.tgz
 aptllm --version
 ```
 
@@ -56,7 +56,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@v0.3.1
+      - uses: aptllm/aptllm-cli@v0.3.2
         id: trial
         with:
           challenge: default
@@ -89,6 +89,6 @@ In a Git checkout, `aptllm scan .` uses Git to list tracked and unignored files 
 
 ## Rust toolchains and scan results
 
-On main, `check` warns on stderr if a Rust solution omits the root Rust toolchain file from its inputs. Add the pin explicitly and preinstall the compiler before offline evaluation. This changes the benchmark fingerprint. Compare both versions again under the same pin. The CLI never stages extra files automatically.
+`check` warns on stderr if a Rust solution omits the root Rust toolchain file from its inputs. Add the pin explicitly and preinstall the compiler before offline evaluation. This changes the benchmark fingerprint. Compare both versions again under the same pin. The CLI never stages extra files automatically.
 
 The allocation scanner skips common dedicated test filenames. Use tests as correctness guards and confirm that the suggested implementation runs in production.
