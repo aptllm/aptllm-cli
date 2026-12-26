@@ -15,10 +15,10 @@ Version 0.6.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptl
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.5.0
-curl -fsSLO "$release/aptllm-cli-0.5.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.6.0
+curl -fsSLO "$release/aptllm-cli-0.6.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.5.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.6.0.tgz
 aptllm --version
 ```
 
@@ -119,7 +119,7 @@ For repeated benchmarks with per-metric limits, every seed and the aggregate mus
 
 ## Optional GitHub reporting
 
-Run these commands at the repository root with CLI 0.5.0 or newer. Keep your existing tests and workflows.
+Run these commands at the repository root with CLI 0.6.0 or newer. Keep your existing tests and workflows.
 
 ```sh
 aptllm scan .
