@@ -6,17 +6,17 @@ Measure a code change against a fixed benchmark locally or in GitHub Actions. Yo
 
 ## Challenge format
 
-Version 0.3.2 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.4.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.3.2
-curl -fsSLO "$release/aptllm-cli-0.3.2.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.4.0
+curl -fsSLO "$release/aptllm-cli-0.4.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.3.2.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.4.0.tgz
 aptllm --version
 ```
 
@@ -37,7 +37,21 @@ aptllm baseline
 
 Use `min` for lower scores. Append required fixture paths after the direction. Setup writes a manifest, workflow, helpers and contributor guidance. Review the diff before committing. With an existing manifest, skip setup and use `aptllm --challenge NAME check` and `aptllm --challenge NAME baseline`. Compare scores with matching benchmark fingerprints and environments after editing just the solution.
 
-Scan and check do not run the evaluator. Try, baseline and the Action execute repository code in a temporary directory with the declared files. This is **not a sandbox**. Only run trusted revisions on runners without secrets or sensitive access. Hosted reporting is optional and requires a separate invitation.
+## Compare an edit without a checkout
+
+Review both versions of the solution and the current evaluator first. With your edit still uncommitted, run
+
+```sh
+aptllm --challenge NAME compare --base HEAD --repeat 3
+```
+
+Use a local commit ID instead of HEAD to compare against an older solution at the same path. Omit `--challenge NAME` for a single challenge. The command reads the Git blob directly and measures the working file including unstaged edits. It leaves the index, refs and checkout alone. No results are uploaded by the CLI.
+
+Both sides use one snapshot of the **current** manifest and declared inputs. The base can predate the challenge. Review `changedInputs` before drawing conclusions. For independent PR review use a trusted evaluator and [review the change separately](REVIEW.md).
+
+Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
+
+Scan and check do not run the evaluator. Try, baseline, compare and the Action execute repository code in a temporary directory with the declared files. This is **not a sandbox**. Only run trusted revisions on runners without secrets or sensitive access. Hosted reporting is optional. Connect your repository in the [open beta](https://app.aptllm.com/) to get started.
 
 ## Measure in an existing workflow
 
@@ -56,7 +70,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@v0.3.2
+      - uses: aptllm/aptllm-cli@v0.4.0
         id: trial
         with:
           challenge: default

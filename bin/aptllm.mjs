@@ -1134,7 +1134,8 @@ aptllm list                            List installed challenges
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm [--challenge NAME] setup --help Preview or install GitHub tooling
 aptllm [--challenge NAME] check         Validate a manifest and its files
-aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally`;
+aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
+aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
 function inspect(name) {
   const root = process.cwd();
   const path = join5(folder(name), "aptllm.json");
@@ -1167,6 +1168,9 @@ Run trusted code in a temporary directory. Include all fixed files. Print only J
     `
 `;
   const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+  return { ...staged(name, raw, config, pin, candidate, fixtures, "trial"), provisional: true };
+}
+function staged(name, raw, config, pin, candidate, fixtures, mode) {
   const dir = mkdtempSync(join5(tmpdir(), "aptllm-trial-"));
   try {
     let stage = function (path, data) {
@@ -1177,10 +1181,86 @@ Run trusted code in a temporary directory. Include all fixed files. Print only J
     stage(join5(folder(name), "aptllm.json"), raw);
     stage(config.solution, candidate);
     for (const [path, bytes] of fixtures) stage(path, bytes);
-    return { ...evaluate(dir, name, config, pin, "trial"), provisional: true };
+    if (mode === "compare") {
+      const snapshot = inspectChallenge(dir, readFileSync(join5(dir, folder(name), "aptllm.json"), "utf8"));
+      if (snapshot.pin !== pin || !snapshot.candidate.equals(candidate))
+        throw Error("Benchmark or solution changed during staging");
+    }
+    return evaluate(dir, name, config, pin, mode);
   } finally {
     rmSync2(dir, { recursive: true, force: true });
   }
+}
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20]";
+function compare(root, selected, args) {
+  const { values } = parseArgs({
+    args,
+    options: { base: { type: "string" }, repeat: { type: "string" }, help: { type: "boolean" } },
+  });
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base.";
+  const repeat = Number(values.repeat ?? 1);
+  if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
+    throw Error(compareUsage);
+  const name = choose(root, selected, "aptllm");
+  const manifest = join5(folder(name), "aptllm.json");
+  checkPath(root, manifest);
+  const raw = readFileSync(manifest, "utf8");
+  const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+  function git(args, failure, maxBuffer = 1048576) {
+    const result = spawnSync("git", ["--no-replace-objects", "--literal-pathspecs", ...args], {
+      cwd: root, maxBuffer, timeout: 15000,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
+    });
+    if (result.error || result.status !== 0) throw Error(failure);
+    return result.stdout;
+  }
+  const base = git(["rev-parse", "--verify", "--end-of-options", values.base + "^{commit}"],
+    "Cannot resolve local base commit. Run from a Git checkout with the requested revision.").toString().trim();
+  const fixed = [[manifest, Buffer.from(raw)], ...fixtures];
+  const tree = git(["ls-tree", "-z", base, "--", config.solution, ...fixed.map(([path]) => path)],
+    "Cannot inspect base files").toString().split("\0");
+  const blobs = new Map();
+  for (const entry of tree) {
+    const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/.exec(entry);
+    if (match) blobs.set(match[2], match[1]);
+  }
+  const blob = blobs.get(config.solution);
+  if (!blob) throw Error("Missing regular solution file at base: " + config.solution);
+  const original = git(["cat-file", "blob", blob], "Cannot read base solution (limit 256 KiB)", 262144);
+  if (original.length > 262144 || original.includes(0)) throw Error("Expected a text base solution up to 256 KiB");
+  const changedInputs = fixed.filter(([path, bytes]) => {
+    const id = createHash(base.length === 64 ? "sha256" : "sha1")
+      .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+    return blobs.get(path) !== id;
+  }).map(([path]) => path);
+  if (changedInputs.length)
+    console.error("Using current benchmark. Changed or missing at base: " + changedInputs.join(", "));
+  const run = bytes => staged(name, raw, config, pin, bytes, fixtures, "compare");
+  const pairs = [];
+  const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
+  function difference(a, b, direction) {
+    if (a === null || b === null) return { delta: null, verdict: "invalid" };
+    const delta = b - a;
+    if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
+    const better = direction === "min" ? delta < 0 : delta > 0;
+    return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
+  }
+  for (let i = 0; i < repeat; i++) {
+    const [a, b] = i % 2 ? [run(candidate), run(original)].reverse() : [run(original), run(candidate)];
+    const result = difference(a.score, b.score, config.direction);
+    counts[result.verdict]++;
+    const criteria = config.criteria?.map(({ name, direction }) => ({
+      name, direction, ...difference(a.metrics[name], b.metrics[name], direction),
+    }));
+    pairs.push({ base: a, working: b, ...result, criteria });
+  }
+  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  if (counts.invalid) process.exitCode = 1;
+  return {
+    challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    metric: config.metric, direction: config.direction, base,
+    baseSha256: digest(original), workingSha256: digest(candidate), counts, pairs,
+  };
 }
 function main() {
   const args = process.argv.slice(2);
@@ -1198,6 +1278,7 @@ function main() {
     return JSON.parse(
       readFileSync5(new URL("../package.json", import.meta.url), "utf8"),
     ).version;
+  if (command === "compare") return compare(root, selected, args);
   if (command === "try") return trial(root, selected ?? "default", args);
   if (command === "setup")
     return setupRepository(root, selected, args, "aptllm");
@@ -1293,6 +1374,7 @@ function evaluate(root, name, spec, benchmark, mode) {
     );
   const result = submission.shape.result.parse(JSON.parse(child.stdout));
   const outcome = measure(spec, result);
+  if (mode === "compare") return outcome;
   if (outcome.score === null) throw Error(outcome.error);
   if (!action) return { ...info, ...outcome };
   const file = process.env.GITHUB_OUTPUT;
