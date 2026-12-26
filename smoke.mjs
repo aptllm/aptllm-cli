@@ -189,6 +189,31 @@ try {
   const check = JSON.parse(cli("check"));
   const baseline = JSON.parse(cli("baseline"));
   assert.equal(baseline.score, 7);
+  // The benchmark is untracked and a separate edit is staged.
+  const git = (...args) => run("git", args);
+  git("-c", "user.name=CLI test", "-c", "user.email=test@example.org",
+    "-c", "commit.gpgsign=false", "commit", "-qm", "No solution yet");
+  writeFileSync(file("solution.txt"), "5");
+  git("add", "solution.txt");
+  git("-c", "user.name=CLI test", "-c", "user.email=test@example.org",
+    "-c", "commit.gpgsign=false", "commit", "-qm", "Base solution");
+  writeFileSync(file("solution.txt"), "7");
+  git("add", "bench.go");
+  const before = () => [git("show-ref", "--head"), git("remote", "-v"),
+    readFileSync(file(".git/index")), readFileSync(file("solution.txt")), readFileSync(manifest)];
+  const state = before();
+  const pair = JSON.parse(cli("compare", "--base", "HEAD", "--repeat", "2"));
+  assert.equal(pair.benchmark, check.benchmark);
+  assert.equal(pair.base, git("rev-parse", "HEAD").trim());
+  assert.notEqual(pair.baseSha256, pair.workingSha256);
+  assert.equal(pair.counts.improved, 2);
+  assert.deepEqual(pair.changedInputs, ["challenges/quality/aptllm.json", "evaluate.mjs"]);
+  for (const row of pair.pairs)
+    assert.deepEqual(row, {base: {score: 5}, working: {score: 7}, delta: 2, verdict: "improved"});
+  assert.throws(() => cli("compare", "--base", "HEAD~1"), /Missing regular solution/);
+  assert.throws(() => cli("compare", "--base", "HEAD", "--repeat", "0"), /repeat/);
+  assert.throws(() => cli("compare", "--base", "unknown"), /Cannot resolve/);
+  assert.deepEqual(before(), state);
   assert.equal(trial.benchmark, baseline.benchmark);
   assert.equal(baseline.benchmark, check.benchmark);
   assert(!existsSync(file("unexpected")));
@@ -238,6 +263,14 @@ try {
   assert.equal(JSON.parse(cli("baseline")).score, 2);
   spec.criteria[0].min = 2;
   writeFileSync(manifest, JSON.stringify(spec));
+  assert.throws(() => cli("compare", "--base", "HEAD"), (err) => {
+    const report = JSON.parse(err.stdout);
+    assert.equal(report.counts.invalid, 1);
+    assert.equal(report.pairs[0].delta, null);
+    assert.equal(report.pairs[0].criteria[1].verdict, "tied");
+    assert.match(report.pairs[0].working.error, /Outside limits/);
+    return true;
+  });
   assert.throws(() => action(), /Outside limits/);
   assert.equal(readFileSync(output, "utf8"), reported);
   symlinkSync("solution.txt", file("link.txt"));
