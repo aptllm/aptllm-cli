@@ -164,6 +164,15 @@ try {
   assert.equal(lower.metric, "Loss");
   assert.equal(lower.direction, "min");
   assert(!existsSync(file(".github")));
+  const minimal = [...setup, "--manifest-only"];
+  const preview = cli(...minimal, "--dry-run");
+  assert.deepEqual(preview.split("\n").filter(l => /^(Create|Append)/.test(l)),
+    ["Create challenges/quality/aptllm.json"]);
+  assert(!existsSync(manifest));
+  cli(...minimal);
+  assert(!existsSync(file(".github")));
+  assert.equal(JSON.parse(cli("baseline")).score, 7);
+  assert.equal(JSON.parse(cli("check")).benchmark, trial.benchmark);
   cli(...setup);
   assert.match(cli(...setup), /Already configured/);
   assert.equal(JSON.parse(cli("list"))[0].name, "quality");
@@ -203,6 +212,13 @@ try {
     readFileSync(file(".git/index")), readFileSync(file("solution.txt")), readFileSync(manifest)];
   const state = before();
   const pair = JSON.parse(cli("compare", "--base", "HEAD", "--repeat", "2"));
+  const progress = spawnSync(file("node_modules/.bin/aptllm"),
+    ["compare","--base","HEAD","--repeat","2","--progress"], {cwd,encoding:"utf8"});
+  assert.equal(progress.status, 0);
+  assert.deepEqual(JSON.parse(progress.stdout), pair);
+  assert.deepEqual(progress.stderr.split("\n").filter(l => l.startsWith("Pair")).map(l => l.replace(/ [0-9]+ms$/, "")),
+    ["Pair 1/2 base start", "Pair 1/2 base finish", "Pair 1/2 working start", "Pair 1/2 working finish",
+     "Pair 2/2 working start", "Pair 2/2 working finish", "Pair 2/2 base start", "Pair 2/2 base finish"]);
   assert.equal(pair.benchmark, check.benchmark);
   assert.equal(pair.base, git("rev-parse", "HEAD").trim());
   assert.notEqual(pair.baseSha256, pair.workingSha256);
@@ -277,6 +293,29 @@ try {
   spec.solution = "link.txt";
   writeFileSync(manifest, JSON.stringify(spec));
   assert.throws(() => cli("check"), /symlink/i);
+  const workflow = file(".github/workflows/aptllm-report.yml");
+  const original = readFileSync(workflow);
+  const readme = readFileSync(file("README.md"));
+  cli("--challenge","second","setup","solution.txt","measure.mjs","min","fixed data.txt","--manifest-only");
+  assert.deepEqual(readFileSync(workflow),original);
+  assert.deepEqual(readFileSync(file("README.md")),readme);
+  writeFileSync(manifest,JSON.stringify({...spec,solution:"solution.txt"}));
+  assert.throws(() => cli("setup","--all"),/Preserving/);
+  assert.deepEqual(readFileSync(workflow),original);
+  rmSync(workflow);
+  assert.match(cli("setup","--all","--dry-run"),/Challenges: quality, second/);
+  assert(!existsSync(workflow));
+  cli("setup","--all");
+  const generated = readFileSync(workflow,"utf8");
+  const [evaluate, report] = generated.split("\n  report:");
+  assert(!evaluate.includes("id-token: write"));
+  assert.match(report,/id-token: write/);
+  assert.match(report,/repository: aptllm\/aptllm-cli/);
+  assert.match(report,/APTLLM_BENCHMARK:/);
+  assert.match(report,/APTLLM_CHALLENGE: "second"/);
+  assert(!generated.includes("pull_request"));
+  assert.match(cli("setup","--all"),/Already configured/);
+  assert.throws(()=>cli("--challenge","second","setup","--all"));
   console.log("Offline install, setup, scoring and Action checks passed");
 } finally {
   rmSync(cwd, { recursive: true, force: true });

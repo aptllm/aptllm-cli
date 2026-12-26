@@ -6,7 +6,7 @@ Measure a code change against a fixed benchmark locally or in GitHub Actions. Yo
 
 ## Challenge format
 
-Version 0.4.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.5.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
@@ -19,6 +19,25 @@ curl -fsSLO "$release/SHA256SUMS" &&
 shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.4.0.tgz
 aptllm --version
 ```
+
+## Connect a repository with existing CI
+
+Run these commands at the repository root with CLI 0.5.0 or newer. Keep your existing tests and workflows.
+
+```sh
+aptllm scan .
+aptllm list
+aptllm setup --all --dry-run
+aptllm setup --all
+```
+
+If there are no challenges yet, first run `aptllm --challenge quality setup solution.py evaluate.py max --manifest-only` with your own filenames and direction. Append any fixed inputs. Preview with `--dry-run`. This writes only the manifest and leaves your README and workflows alone.
+
+1. Review each manifest, its evaluator and the runtimes it needs. Run `aptllm --challenge NAME check` and `aptllm --challenge NAME baseline` for each trusted challenge. Review changes in an isolated checkout without secrets.
+2. Review the one generated file at `.github/workflows/aptllm-report.yml`. Add any required toolchain setup to the evaluation job. The workflow lists each approved challenge explicitly. When adding a challenge, review the updated preview. The CLI preserves a differing workflow.
+3. Merge on the default branch. Before setting any variables, manually dispatch **AptLLM repository measurements** to test evaluation in GitHub Actions. Each challenge runs on the same hosted runner, so only include trusted code. The reporting job has a separate runner, checks out the pinned sender and uses GitHub identity. It never checks out your project.
+4. In [AptLLM](https://app.aptllm.com/), select only your repository in the GitHub App, then connect it and confirm the expected revision and challenges. Once the host accepts reporting, set the repository Actions variable `APTLLM_PLATFORM_ORIGIN` to the API origin, for example `https://api.aptllm.com`. No personal access token or AptLLM secret is required. Dispatch again to verify the first report. Future default-branch pushes run the workflow automatically. If the revision is still syncing, refresh repository status and rerun on the current revision.
+5. Check the reported score and fingerprint in the workspace. Reporting does not publish workspace results. Workflow logs, job summaries and source in public GitHub repositories are public. Keep sensitive experiments in private environments.
 
 ## Measure a change
 
@@ -49,7 +68,7 @@ Use a local commit ID instead of HEAD to compare against an older solution at th
 
 Both sides use one snapshot of the **current** manifest and declared inputs. The base can predate the challenge. Review `changedInputs` before drawing conclusions. For independent PR review use a trusted evaluator and [review the change separately](REVIEW.md).
 
-Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
+Use `--progress` for pair numbers, sides and elapsed times on stderr while redirecting the JSON result to a file. Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
 
 Scan and check do not run the evaluator. Try, baseline, compare and the Action execute repository code in a temporary directory with the declared files. This is **not a sandbox**. Only run trusted revisions on runners without secrets or sensitive access. Hosted reporting is optional. Connect your repository in the [open beta](https://app.aptllm.com/) to get started.
 

@@ -583,7 +583,7 @@ var findingSchema = z7.object({
 
 // setup
 var usage =
-  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--no-badge] [--mcp-origin HTTPS_ORIGIN]";
+  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all [--dry-run]";
 var kit = (file) =>
   readFileSync3(new URL("../kit/" + file, import.meta.url), "utf8");
 function badge(name) {
@@ -647,6 +647,103 @@ function proposedChallenge(name, positionals, values) {
     ...evaluation(evaluator),
   };
 }
+// Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
+// start running on push until the workflow is reviewed again.
+function repositorySetup(root, dryRun) {
+  const names = challengeNames(root);
+  if (!names.length) throw Error("No challenges found. Create a manifest first.");
+  if (names.length > 32) throw Error("Hosted repositories support up to 32 challenges");
+  const specs = names.map(name => {
+    const path = join(folder(name), "aptllm.json");
+    return inspectChallenge(root, existing(root, path)).config;
+  });
+  const workflow = ".github/workflows/aptllm-report.yml";
+  const pin = "62656599d2a9bfb2fe5ebc21291e5e3f17d87562";
+  const lines = [
+    "name: AptLLM repository measurements",
+    "on:",
+    "  push:",
+    "  workflow_dispatch:",
+    "permissions: {}",
+    "concurrency:",
+    "  group: aptllm-report-${{ github.ref }}",
+    "  cancel-in-progress: true",
+    "jobs:",
+    "  evaluate:",
+    "    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || vars.APTLLM_PLATFORM_ORIGIN != '')",
+    "    runs-on: ubuntu-24.04",
+    "    timeout-minutes: 20",
+    "    permissions:",
+    "      contents: read",
+    "    outputs:",
+    ...names.flatMap((_, i) => [
+      "      result" + i + ": ${{ steps.m" + i + ".outputs.result }}",
+      "      pin" + i + ": ${{ steps.m" + i + ".outputs.benchmark }}",
+    ]),
+    "    steps:",
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "        with:",
+    "          persist-credentials: false",
+    ...(specs.some(s => s.evaluate[0] === "bun") ? [
+      "      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+      "        with:",
+      "          bun-version: 1.4.4",
+    ] : []),
+    ...names.flatMap((name, i) => [
+      "      - name: Measure " + name,
+      "        id: m" + i,
+      "        if: ${{ !cancelled() }}",
+      "        uses: aptllm/aptllm-cli@" + pin,
+      "        with:",
+      "          challenge: " + JSON.stringify(name),
+    ]),
+    "  report:",
+    "    needs: evaluate",
+    "    if: ${{ !cancelled() && needs.evaluate.result != 'skipped' && vars.APTLLM_PLATFORM_ORIGIN != '' }}",
+    "    runs-on: ubuntu-24.04",
+    "    timeout-minutes: 5",
+    "    permissions:",
+    "      contents: read",
+    "      id-token: write",
+    "    steps:",
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "        with:",
+    "          repository: aptllm/aptllm-cli",
+    "          ref: " + pin,
+    "          persist-credentials: false",
+    "          sparse-checkout: kit/aptllm-report.ts",
+    "          sparse-checkout-cone-mode: false",
+    "      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903",
+    "        with:",
+    "          node-version: 24",
+    "          package-manager-cache: false",
+    ...names.flatMap((name, i) => [
+      "      - name: Report " + name,
+      "        if: ${{ !cancelled() && needs.evaluate.outputs.result" + i + " != '' && needs.evaluate.outputs.pin" + i + " != '' }}",
+      "        env:",
+      "          APTLLM_PLATFORM_ORIGIN: ${{ vars.APTLLM_PLATFORM_ORIGIN }}",
+      "          APTLLM_CHALLENGE: " + JSON.stringify(name),
+      "          APTLLM_BENCHMARK: ${{ needs.evaluate.outputs.pin" + i + " }}",
+      "          APTLLM_RESULT: ${{ needs.evaluate.outputs.result" + i + " }}",
+      "        run: node kit/aptllm-report.ts",
+    ]),
+  ];
+  const content = lines.join("\n") + "\n";
+  const before = existing(root, workflow);
+  if (!dryRun && before !== undefined && before !== content)
+    throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
+  if (!dryRun && before === undefined) {
+    mkdirSync2(dirname(join(root, workflow)), { recursive: true });
+    writeFileSync2(join(root, workflow), content, { flag: "wx" });
+  }
+  return [
+    dryRun ? "Preview only" : before === undefined ? "Created " + workflow : "Already configured",
+    "Challenges: " + names.join(", "),
+    "Review runtimes before merging. Dispatch manually before setting the variable to test CI without reporting.",
+    "Set the repository variable APTLLM_PLATFORM_ORIGIN after linking to enable default branch reporting.",
+    ...(dryRun ? ["Proposed " + workflow, content] : []),
+  ].join("\n");
+}
 function setupRepository(root, selected, args, cli = "aptllm") {
   const usageText = usage.replace(/^aptllm/, cli);
   const { positionals, values } = parseArgs({
@@ -654,6 +751,8 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     allowPositionals: true,
     options: {
       "dry-run": { type: "boolean" },
+      all: { type: "boolean" },
+      "manifest-only": { type: "boolean" },
       "mcp-origin": { type: "string" },
       "no-badge": { type: "boolean" },
       title: { type: "string" },
@@ -662,6 +761,13 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     },
   });
   if (values.help) return usageText;
+  if (values.all) {
+    if (selected || positionals.length || Object.keys(values).some(k => !["all", "dry-run"].includes(k)))
+      throw Error(usageText);
+    return repositorySetup(root, values["dry-run"]);
+  }
+  const manifestOnly = values["manifest-only"];
+  if (manifestOnly && values["mcp-origin"] !== undefined) throw Error(usageText);
   if (
     values["mcp-origin"] !== undefined &&
     (values["no-badge"] ||
@@ -699,21 +805,23 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin } = inspectChallenge(root, raw);
-  const workflow = ".github/workflows/aptllm-report.yml";
-  const previous = existing(root, workflow);
-  const first =
-    previous?.match(/^        default: "([a-z0-9-]+)"$/m)?.[1] ?? name;
-  create(
-    workflow,
-    kit("aptllm-report.yml").replace(
-      '        default: "default"',
-      "        default: " + JSON.stringify(first),
-    ),
-  );
-  for (const file of ["aptllm-evaluate.mjs", "aptllm-report.ts"])
-    create(".github/" + file, kit(file));
+  if (!manifestOnly) {
+    const workflow = ".github/workflows/aptllm-report.yml";
+    const previous = existing(root, workflow);
+    const first =
+      previous?.match(/^        default: "([a-z0-9-]+)"$/m)?.[1] ?? name;
+    create(
+      workflow,
+      kit("aptllm-report.yml").replace(
+        '        default: "default"',
+        "        default: " + JSON.stringify(first),
+      ),
+    );
+    for (const file of ["aptllm-evaluate.mjs", "aptllm-report.ts"])
+      create(".github/" + file, kit(file));
+  }
   const appends = [];
-  if (!values["no-badge"]) {
+  if (!manifestOnly && !values["no-badge"]) {
     const path =
       readdirSync2(root).find((f) => /^readme\.md$/i.test(f)) ?? "README.md";
     const before = existing(root, path);
@@ -873,12 +981,12 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       ? ["Proposed " + manifest, JSON.stringify(config, null, 2)]
       : []),
     "Benchmark " + pin,
-    "Review " + manifest + " and the workflow. No evaluator was run.",
+    "Review " + manifest + (manifestOnly ? "" : " and the workflow") + ". No evaluator was run.",
     "Local check: " + cli + " --challenge " + name + " baseline",
-    "For reporting, link the repository, enable APTLLM_ACTIONS_REPORTS and set the APTLLM_PLATFORM_ORIGIN Actions variable.",
+    ...(manifestOnly ? [] : ["For reporting, link the repository, enable APTLLM_ACTIONS_REPORTS and set the APTLLM_PLATFORM_ORIGIN Actions variable.",
     "After merging, run Report benchmark to AptLLM with challenge " +
       name +
-      ".",
+      "."]),
   ].join(`
 `);
 }
@@ -1132,7 +1240,7 @@ var trialUsage =
 var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
 aptllm try --help                      Run a trusted benchmark before installing files
-aptllm [--challenge NAME] setup --help Preview or install GitHub tooling
+aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
 aptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
@@ -1191,11 +1299,11 @@ function staged(name, raw, config, pin, candidate, fixtures, mode) {
     rmSync2(dir, { recursive: true, force: true });
   }
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20]";
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress]";
 function compare(root, selected, args) {
   const { values } = parseArgs({
     args,
-    options: { base: { type: "string" }, repeat: { type: "string" }, help: { type: "boolean" } },
+    options: { base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
   if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base.";
   const repeat = Number(values.repeat ?? 1);
@@ -1246,7 +1354,26 @@ function compare(root, selected, args) {
     return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
   }
   for (let i = 0; i < repeat; i++) {
-    const [a, b] = i % 2 ? [run(candidate), run(original)].reverse() : [run(original), run(candidate)];
+    function side(label, bytes) {
+      const start = performance.now();
+      const log = state => {
+        if (values.progress)
+          console.error("Pair " + (i + 1) + "/" + repeat + " " + label + " " + state + " " +
+            Math.round(performance.now() - start) + "ms");
+      };
+      log("start");
+      try {
+        const outcome = run(bytes);
+        log(outcome.score === null ? "invalid" : "finish");
+        return outcome;
+      } catch (error) {
+        log("failed");
+        throw error;
+      }
+    }
+    const baseSide = () => side("base", original);
+    const workingSide = () => side("working", candidate);
+    const [a, b] = i % 2 ? [workingSide(), baseSide()].reverse() : [baseSide(), workingSide()];
     const result = difference(a.score, b.score, config.direction);
     counts[result.verdict]++;
     const criteria = config.criteria?.map(({ name, direction }) => ({
