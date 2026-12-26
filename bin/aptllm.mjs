@@ -761,7 +761,7 @@ function repositorySetup(root, dryRun) {
     return inspectChallenge(root, existing(root, path)).config;
   });
   const workflow = ".github/workflows/aptllm-report.yml";
-  const pin = "40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4";
+  const pin = "d26fb42edaaa91daf60602acaddd90d11fdd42c1";
   const lines = [
     "name: AptLLM repository measurements",
     "on:",

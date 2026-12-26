@@ -8,7 +8,7 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.5.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.6.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
@@ -105,13 +105,17 @@ aptllm compare --base HEAD --repeat 2
 
 Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for a configured challenge. This works with custom CI and manifest-only setup. It leaves your repository, workflows and agent instructions untouched. Maintainers can add a line to their existing contributor guide such as “Run `aptllm --challenge NAME guide` from the repository root before measuring a change.”
 
-Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require a build newer than 0.5.0.
+Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
 ## Selecting checks and reviewing workflow changes
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
 
-After a rename, `check --all` and `setup --all --dry-run` warn on stderr about stale or missing challenge names in generated repository workflows. Use `aptllm check --all --require-workflow` in CI to require the generated workflow and matching literal challenge lists in both jobs. This checks the generator's layout only. Custom workflows can keep using ordinary checks. Review local changes before updating the file. These options are newer than 0.5.0.
+After a rename, `check --all` and `setup --all --dry-run` warn on stderr about stale or missing challenge names in generated repository workflows. Use `aptllm check --all --require-workflow` in CI to require the generated workflow and matching literal challenge lists in both jobs. This checks the generator's layout only. Custom workflows can keep using ordinary checks. Review local changes before updating the file. These options require CLI 0.6.0 or later.
+
+## Upgrading from 0.5.0
+
+For repeated benchmarks with per-metric limits, every seed and the aggregate must pass. These benchmarks get a new fingerprint. Establish a fresh baseline and confirm hosted support before enabling reports. Existing workflow files stay untouched. Preview the new Action and sender pins with `aptllm setup --all --dry-run` and review both pins together.
 
 ## Optional GitHub reporting
 
@@ -182,7 +186,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
+      - uses: aptllm/aptllm-cli@d26fb42edaaa91daf60602acaddd90d11fdd42c1
         id: trial
         with:
           challenge: default
