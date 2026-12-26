@@ -268,3 +268,24 @@ CLI 0.7.0 and later accept `"inputs": {"shared":"challenges/common.json","extra"
 Run `aptllm --challenge NAME check` or `aptllm --challenge NAME compare --base HEAD --dry-run` to review the expanded paths. Expansion sorts by ASCII path. An equivalent sorted flat list has the same fingerprint. Existing flat lists keep their original order. Review fingerprints before migrating unsorted lists. The declaration stays outside the evaluator directory. Shared input content affects every consuming fingerprint. The 64-input limit still applies after expansion.
 
 For connected repositories, confirm that your platform supports shared inputs before migrating. Run `aptllm setup --all --dry-run` and review the Action and sender revisions together. Existing workflows keep their pins. Preserve any reporting restrictions when updating them. Older CLI versions, standalone helpers and legacy runners require flat inputs.
+
+## Read native JSON reports in development builds
+
+For scalar benchmarks, use an execution profile with a numeric JSON Pointer and an explicit positive multiplier and unit.
+
+```json
+{
+  "command": ["python3", "evaluate.py"],
+  "result": { "pointer": "/scores/success", "scale": 100, "unit": "percent" }
+}
+```
+
+The command runs normally for each side. Only the selected numeric score enters the measurement. Missing values, strings and nonfinite results fail. Each selection field contributes to the fingerprint. Use compatible discovery and Action revisions before enabling this format. Keep existing scoring contracts for multi-criterion and seeded evaluations.
+
+To inspect two saved reports without executing an evaluator or installing a challenge, run this from their directory.
+
+```sh
+aptllm inspect-results base.json edit.json --pointer /scores/success --direction max --scale 100 --unit percent
+```
+
+Supply regular relative files up to 1 MiB each. The same conversion applies to both values. Verify source units and input equivalence yourself. This command reports file hashes, the delta and an unverified verdict. It cannot establish a verified pair, update a baseline or publish results.

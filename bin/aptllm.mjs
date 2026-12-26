@@ -550,8 +550,14 @@ const argv = z7.array(z7.string()).min(1).refine(
   args => !!args[0]?.trim() && args.every(arg => !arg.includes("\0")),
   "Expected an executable followed by literal arguments",
 );
+const resultSelection = z7.strictObject({
+  pointer: z7.string().max(512).regex(/^\/(?:[^~\p{Cc}]|~[01])*$/u),
+  scale: z7.number().positive(),
+  unit: z7.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Cf}]+$/u),
+});
 const execution = z7.strictObject({
   command: argv,
+  result: resultSelection.optional(),
   cwd: file.optional(),
   editable: z7.array(file).min(1).max(15).optional(),
   env: z7.record(
@@ -662,6 +668,7 @@ function inspectChallenge(root, raw) {
   }
   if (!Array.isArray(config.evaluate)) {
     const profile = config.evaluate;
+    if (profile.result && (config.criteria || config.seeds)) throw Error("A native result selector requires scalar scoring");
     if (config.volunteer) throw Error("Volunteer scoring requires an array command");
     if (profile.env) profile.env = Object.fromEntries(Object.entries(profile.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
     const datasets = profile.datasets ?? [];
@@ -784,6 +791,7 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
+  if (specs.some(spec => spec.evaluate.result)) throw Error("Native result selectors require a compatible Action pin");
   const workflow = ".github/workflows/aptllm-report.yml";
   const pin = "f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae";
   const lines = [
@@ -1382,6 +1390,7 @@ var trialUsage =
 var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
 aptllm [--challenge NAME] guide         Print a local contributor guide without writing files
+aptllm inspect-results BASE WORKING --pointer /path --direction min|max  Inspect unverified local JSON reports
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
@@ -1611,6 +1620,7 @@ function compare(root, selected, args) {
   };
   const comparison = {
     challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    ...(config.evaluate.result && {selection:config.evaluate.result}),
     ...(declaration && {sharedList: declaration[0], inputs: config.inputs}),
     metric: config.metric, direction: config.direction, base,
     baseSha256: digest(original), workingSha256: digest(candidate),
@@ -1624,13 +1634,6 @@ function compare(root, selected, args) {
     : staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
-  function difference(a, b, direction) {
-    if (a === null || b === null) return { delta: null, verdict: "invalid" };
-    const delta = b - a;
-    if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
-    const better = direction === "min" ? delta < 0 : delta > 0;
-    return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
-  }
   for (let i = 0; i < repeat; i++) {
     function side(label, bytes) {
       const start = performance.now();
@@ -1674,6 +1677,53 @@ function compare(root, selected, args) {
   }
   return { ...comparison, counts, pairs, regressedCriteria };
 }
+// Only own JSON members are addressable. No expressions or implicit conversions.
+function selectedScore(data, selection) {
+  let value = data;
+  for (const part of selection.pointer.slice(1).split("/")) {
+    const key = part.replaceAll("~1","/").replaceAll("~0","~");
+    if (value === null || typeof value !== "object" || !Object.hasOwn(value,key) ||
+        (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)))
+      throw Error("Missing report value at the selected JSON pointer");
+    value = value[key];
+  }
+  if (!Number.isFinite(value) || !Number.isFinite(value * selection.scale))
+    throw Error("Expected a finite numeric report value after scaling");
+  return value * selection.scale;
+}
+function difference(a, b, direction) {
+  if (a === null || b === null) return { delta: null, verdict: "invalid" };
+  const delta = b - a;
+  if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
+  const better = direction === "min" ? delta < 0 : delta > 0;
+  return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
+}
+function inspectResults(root, args) {
+  const {values,positionals} = parseArgs({args,allowPositionals:true,options:{
+    pointer:{type:"string"}, scale:{type:"string"}, unit:{type:"string"}, direction:{type:"string"},
+  }});
+  if (positionals.length !== 2 || !["min","max"].includes(values.direction) || !values.pointer)
+    throw Error("Use aptllm inspect-results BASE WORKING --pointer /path --direction min|max [--scale NUMBER --unit UNIT]");
+  const selection = resultSelection.parse({
+    pointer:values.pointer, scale:Number(values.scale ?? 1), unit:values.unit ?? "unknown",
+  });
+  function read(path) {
+    checkPath(root,path);
+    if (lstatSync(join(root,path)).size > 1048576) throw Error("Report exceeds 1 MiB");
+    const raw = readFileSync(join(root,path));
+    if (raw.length > 1048576) throw Error("Report exceeds 1 MiB");
+    let data;
+    try { data = JSON.parse(raw.toString("utf8")); }
+    catch { throw Error("Expected a JSON report"); }
+    return { score:selectedScore(data,selection), sha256:createHash("sha256").update(raw).digest("hex") };
+  }
+  const [base,working] = positionals.map(read);
+  return {
+    source:"saved reports", verification:"unverified", publicationEligible:false,
+    inputs:"unknown", sourceUnits:"unknown", selection, direction:values.direction, base, working,
+    ...difference(base.score,working.score,values.direction),
+  };
+}
 function main() {
   const args = process.argv.slice(2);
   let selected;
@@ -1706,6 +1756,7 @@ function main() {
     schema.properties.direction.description = "Use min for lower scores or max for higher scores.";
     return schema;
   }
+  if (command === "inspect-results" && !selected) return inspectResults(root,args);
   if (command === "compare") return compare(root, selected, args);
   if (command === "try") return trial(root, selected ?? "default", args);
   if (command === "setup")
@@ -1901,6 +1952,7 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
   if (!Array.isArray(spec.evaluate)) {
     info.editable = editableFiles(spec);
     info.cwd = spec.evaluate.cwd ?? ".";
+    if (spec.evaluate.result) info.selection = spec.evaluate.result;
     info.datasets = spec.evaluate.datasets ?? [];
   }
   if (mode === "check") {
@@ -1951,7 +2003,8 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
   try { data = JSON.parse(child.stdout); }
   catch { throw Error("Expected only JSON on evaluator stdout"); }
   const caseValues = mode === "cases" ? caseMap(child.stdout, data) : undefined;
-  if (data && typeof data === "object") delete data.cases;
+  if (spec.evaluate.result) data = {score:selectedScore(data,spec.evaluate.result)};
+  else if (data && typeof data === "object") delete data.cases;
   if ((caseValues || spec.sharedList) && Array.isArray(spec.evaluate)) {
     const key = spec.seeds ? "samples" : spec.criteria ? "metrics" : "score";
     data = { [key]: data[key] };

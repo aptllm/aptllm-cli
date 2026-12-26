@@ -508,6 +508,54 @@ try {
     rmSync(file(shared));
     writeFileSync(manifest,original);
   }
+  {
+    const oldSpec = readFileSync(manifest);
+    const oldEval = readFileSync(file("evaluate.mjs"));
+    const command = ["node","evaluate.mjs"];
+    const result = {pointer:"/scores/a~1b~0/0",scale:100,unit:"percent"};
+    const configure = definition => writeFileSync(manifest,JSON.stringify({
+      ...JSON.parse(oldSpec),evaluate:{command,result:definition},
+    }));
+    writeFileSync(file("evaluate.mjs"),`
+      import {readFileSync} from "node:fs";
+      const x = Number(readFileSync("solution.txt")) / 10;
+      console.log(JSON.stringify({scores:{"a/b~":[x]}, sensitive:"omit-me"}));
+    `);
+    configure(result);
+    const paired = JSON.parse(cli("compare","--base","HEAD"));
+    assert.equal(paired.pairs[0].base.score,50);
+    assert.equal(paired.pairs[0].working.score,70);
+    assert.equal(paired.pairs[0].delta,20);
+    const nativeOutput = file("native-output");
+    run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality",GITHUB_OUTPUT:nativeOutput});
+    assert.equal(readFileSync(nativeOutput,"utf8"),
+      "score=70\nbenchmark="+paired.benchmark+'\nresult={"score":70}\n');
+    for (const patch of [{scale:1},{unit:"fraction"},{pointer:"/scores"}]) {
+      configure({...result,...patch});
+      assert.notEqual(JSON.parse(cli("check")).benchmark,paired.benchmark);
+    }
+    for (const patch of [{scale:0},{pointer:"invalid"},{pointer:"/bad~2"}]) {
+      configure({...result,...patch});
+      assert.throws(()=>cli("check"));
+    }
+    configure(result);
+    writeFileSync(file("evaluate.mjs"),"process.exit(9)");
+    const args = ["inspect-results","base.json","edit.json","--pointer","/scores/x","--direction","max","--unit","percent","--scale","100"];
+    writeFileSync(file("base.json"),'{"scores":{"x":0.5}}');
+    writeFileSync(file("edit.json"),'{"scores":{"x":0.75},"sensitive":"omit-me"}');
+    const report = JSON.parse(cli(...args));
+    assert.equal(report.delta,25);
+    assert.equal(report.verification,"unverified");
+    assert.equal(report.publicationEligible,false);
+    assert.equal(report.inputs,"unknown");
+    assert(!JSON.stringify(report).includes("omit-me"));
+    for (const invalid of ["{}",'{"scores":{"x":"1"}}','{"scores":{"x":1e309}}']) {
+      writeFileSync(file("edit.json"),invalid);
+      assert.throws(()=>cli(...args),/Missing report|finite numeric/);
+    }
+    writeFileSync(file("evaluate.mjs"),oldEval);
+    writeFileSync(manifest,oldSpec);
+  }
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
   assert.equal(JSON.parse(cli("compare","--base","HEAD","--dry-run")).dryRun, true);
