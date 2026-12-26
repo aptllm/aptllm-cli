@@ -6,19 +6,117 @@ Measure a code change against a fixed benchmark locally or in GitHub Actions. Yo
 
 ## Challenge format
 
-Version 0.4.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.5.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.4.0
-curl -fsSLO "$release/aptllm-cli-0.4.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.5.0
+curl -fsSLO "$release/aptllm-cli-0.5.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.4.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.5.0.tgz
 aptllm --version
 ```
+
+## Use an existing project layout
+
+Keep source, test fixtures and measurement tools where they already live. Put a single `aptllm.json` at the root, or put only the manifests in `challenges/NAME/aptllm.json` for multiple objectives. All file paths are relative to the repository root, even for named challenges. A manifest works with any language whose evaluator can run a command and print JSON.
+
+For example, a route planner could keep its editable policy in a package, the scoring program in a shared tools directory and a fixed set of trips in a data directory.
+
+```json
+{
+  "title": "Reduce delivery distance",
+  "metric": "Total kilometers",
+  "direction": "min",
+  "solution": "packages/planner/policy.toml",
+  "inputs": ["tools/distance.py", "data/trips.csv"],
+  "evaluate": ["python3", "-I", "tools/distance.py", "data/trips.csv"],
+  "timeoutMs": 30000
+}
+```
+
+Run `aptllm check --all` before executing anything. After reviewing the code, use `aptllm baseline --all` locally or in any CI system. Both return JSON. Neither needs GitHub credentials. Select one challenge with `aptllm --challenge NAME baseline`. Use `aptllm schema` for editor integration. The CLI also checks paths, file sizes and scoring rules that JSON Schema cannot fully express.
+
+To create the example from the command line, preview this command, then remove `--dry-run` to write just the manifest.
+
+```sh
+aptllm setup packages/planner/policy.toml min tools/distance.py data/trips.csv \
+  --title 'Reduce delivery distance' --metric 'Total kilometers' \
+  --command '["python3","-I","tools/distance.py","data/trips.csv"]' \
+  --manifest-only --dry-run
+```
+
+`--command` accepts an executable and literal arguments as a JSON array. It replaces extension detection. List each required file explicitly, including the evaluator. Use a tool's own package or working-directory option when needed. The evaluator runs at the root of a temporary copy of the selected files and should print a result like `{"score":123.5}` to stdout. Send diagnostics to stderr. Install dependencies separately. This is trusted code execution.
+
+For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, excludes the solution, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
+
+The array form measures one editable text file up to 256 KiB against up to 64 fixed files of at most 1 MiB each. The manifest and fixed files together must fit in 8 MiB. Paths use letters, digits, underscores, spaces, dots, slashes and hyphens. Symlinks and traversal are rejected. A project that needs a full checkout should retain its native verification alongside this focused benchmark.
+
+## Multiple editable files and large datasets
+
+Use an object for `evaluate` when a package needs its own working directory, several editable files, literal environment settings or a dataset outside Git. Start with a manifest in a local checkout. For example, this package reads a cached three-byte test fixture containing `abc`.
+
+```json
+{
+  "title": "Reduce route cost",
+  "metric": "Cost",
+  "direction": "min",
+  "solution": "packages/planner/policy.toml",
+  "inputs": ["tools/distance.py", "packages/planner/requirements.lock"],
+  "evaluate": {
+    "command": ["python3", "-I", "../../tools/distance.py", "data/trips.bin"],
+    "cwd": "packages/planner",
+    "editable": ["packages/planner/constraints.toml"],
+    "env": {"OMP_NUM_THREADS": "1"},
+    "datasets": [{
+      "path": "packages/planner/data/trips.bin",
+      "bytes": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }]
+  },
+  "timeoutMs": 30000
+}
+```
+
+Only `command` is required inside the object. All declared paths are repository-relative. The command arguments resolve from `cwd`, which defaults to the staged root. Include your dependency lockfiles in `inputs` and prepare a matching runtime separately. Use `env` for public, literal, uppercase settings. Keep secrets out of the manifest. The benchmark covers the declared settings, editable paths, dataset identities and fixed inputs. It cannot attest to the installed runtime.
+
+Prepare data separately using your project's existing source and license instructions. Store each object under its lowercase SHA-256 in an absolute cache directory outside the checkout. For the example fixture run
+
+```sh
+export APTLLM_DATA_DIR="$(mktemp -d)"
+printf abc > "$APTLLM_DATA_DIR/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+aptllm check
+aptllm baseline
+# Edit policy.toml, constraints.toml or both.
+aptllm compare --base HEAD --repeat 2
+```
+
+- Declare up to 15 extra editable text files, each up to 256 KiB. Compare reads the entire set from the base commit and the working tree. Every path must exist on both sides.
+- Declare up to 16 dataset objects totaling 8 GiB. A new digest selects a new dataset version. Check streams and verifies each object without running the evaluator. Every evaluation verifies a fresh copy before starting. Budget temporary disk space for the full dataset.
+- The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
+- Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
+
+## Optional GitHub reporting
+
+Run these commands at the repository root with CLI 0.5.0 or newer. Keep your existing tests and workflows.
+
+```sh
+aptllm scan .
+aptllm list
+aptllm setup --all --dry-run
+aptllm setup --all
+```
+
+If there are no challenges yet, first run `aptllm --challenge quality setup solution.py evaluate.py max --manifest-only` with your own filenames and direction. Append any fixed inputs. Preview with `--dry-run`. This writes only the manifest and leaves your README and workflows alone.
+
+1. Review each manifest, its evaluator and the runtimes it needs. Run `aptllm --challenge NAME check` and `aptllm --challenge NAME baseline` for each trusted challenge. Review changes in an isolated checkout without secrets.
+2. Review the one generated file at `.github/workflows/aptllm-report.yml`. Add any required toolchain setup to the evaluation job. The workflow lists each approved challenge explicitly. When adding a challenge, review the updated preview. The CLI preserves a differing workflow.
+3. Merge on the default branch. Before setting any variables, manually dispatch **AptLLM repository measurements** to test evaluation in GitHub Actions. Each challenge runs on the same hosted runner, so only include trusted code. The reporting job has a separate runner, checks out the pinned sender and uses GitHub identity. It never checks out your project.
+4. In [AptLLM](https://app.aptllm.com/), select only your repository in the GitHub App, then connect it and confirm the expected revision and challenges. Once the host accepts reporting, set the repository Actions variable `APTLLM_PLATFORM_ORIGIN` to the API origin, for example `https://api.aptllm.com`. No personal access token or AptLLM secret is required. Dispatch again to verify the first report. Future default-branch pushes run the workflow automatically. If the revision is still syncing, refresh repository status and rerun on the current revision.
+5. Check the reported score and fingerprint in the workspace. Reporting does not publish workspace results. Workflow logs, job summaries and source in public GitHub repositories are public. Keep sensitive experiments in private environments.
 
 ## Measure a change
 
@@ -45,11 +143,11 @@ Review both versions of the solution and the current evaluator first. With your 
 aptllm --challenge NAME compare --base HEAD --repeat 3
 ```
 
-Use a local commit ID instead of HEAD to compare against an older solution at the same path. Omit `--challenge NAME` for a single challenge. The command reads the Git blob directly and measures the working file including unstaged edits. It leaves the index, refs and checkout alone. No results are uploaded by the CLI.
+Use a local commit ID instead of HEAD to compare against an older solution at the same path. Omit `--challenge NAME` for a single challenge. The command reads Git blobs directly and measures the working files including unstaged edits. It leaves the index, refs and checkout alone. No results are uploaded by the CLI.
 
 Both sides use one snapshot of the **current** manifest and declared inputs. The base can predate the challenge. Review `changedInputs` before drawing conclusions. For independent PR review use a trusted evaluator and [review the change separately](REVIEW.md).
 
-Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
+Use `--progress` for pair numbers, sides and elapsed times on stderr while redirecting the JSON result to a file. Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
 
 Scan and check do not run the evaluator. Try, baseline, compare and the Action execute repository code in a temporary directory with the declared files. This is **not a sandbox**. Only run trusted revisions on runners without secrets or sensitive access. Hosted reporting is optional. Connect your repository in the [open beta](https://app.aptllm.com/) to get started.
 
@@ -70,7 +168,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@v0.4.0
+      - uses: aptllm/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
         id: trial
         with:
           challenge: default

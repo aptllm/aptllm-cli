@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   writeFileSync,
   existsSync,
@@ -73,6 +75,120 @@ try {
       GITHUB_TOKEN: "sentinel",
     });
   assert.equal(cli("--version").trim(), pack.version);
+  // An unrelated project without Git metadata, supported source extensions,
+  // a package manager, or GitHub integration.
+  const project = file("model lab");
+  mkdirSync(join(project,"packages","routing","fixtures"),{recursive:true});
+  const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
+  const schema = JSON.parse(local("schema"));
+  assert(schema.required.includes("evaluate"));
+  assert.equal(schema.properties.inputs.maxItems,64);
+  assert.equal(schema.properties.inputs.uniqueItems,true);
+  assert.equal(schema.properties.evaluate.anyOf[0].type,"array");
+  const src = "packages/routing/planner.dsl";
+  const data = "packages/routing/fixtures";
+  writeFileSync(join(project,src),"4");
+  writeFileSync(join(project,data,"peak.csv"),"10");
+  writeFileSync(join(project,data,"off peak.csv"),"5");
+  const program = "const fs=require('node:fs'); process.chdir('packages/routing'); " +
+    "const n=Number(fs.readFileSync('planner.dsl')); " +
+    "console.log(JSON.stringify({score:n+Number(fs.readFileSync('fixtures/'+process.argv[1]))}))";
+  const command = JSON.stringify(["node","-e",program,"off peak.csv"]);
+  const contract = [src,"min",data+"/off peak.csv","--command",command];
+  const trialScore = JSON.parse(local("try",...contract));
+  assert.equal(trialScore.score,9);
+  local("setup",...contract,"--manifest-only");
+  assert.equal(JSON.parse(local("baseline")).benchmark,trialScore.benchmark);
+  assert(!existsSync(join(project,".github")));
+  assert(!existsSync(join(project,".git")));
+  assert.throws(()=>local("try",src,"min","--command","node eval"),/JSON array/);
+  run("git",["init","-q"],{},project);
+  run("git",["add","packages"],{},project);
+  writeFileSync(join(project,data,"untracked.csv"),"9");
+  const named = ["--challenge","cost","setup",src,"min","--command",command,
+    "--include","packages/routing","--include",data,"--manifest-only"];
+  const previewCost = local(...named,"--dry-run");
+  assert.match(previewCost,/Fixed inputs: 2\/64, 3 bytes/);
+  assert(!previewCost.includes("untracked.csv"));
+  assert(!existsSync(join(project,"challenges")));
+  local(...named);
+  const fixed = JSON.parse(readFileSync(join(project,"challenges/cost/aptllm.json")));
+  assert.deepEqual(fixed.inputs,[data+"/off peak.csv",data+"/peak.csv"]);
+  assert.deepEqual(fixed.evaluate,JSON.parse(command));
+  assert.deepEqual(JSON.parse(local("check","--all")).map(x=>x.challenge),["default","cost"]);
+  assert.deepEqual(JSON.parse(local("baseline","--all")).map(x=>x.score),[9,9]);
+  assert.throws(()=>local(...named,"--include","../outside"),/repository-relative/);
+  assert.throws(()=>local(...named,"--include","missing"),/No tracked files/);
+  assert.throws(()=>local("--challenge","cost","baseline","--all"));
+  symlinkSync("peak.csv",join(project,data,"alias.csv"));
+  run("git",["add",data+"/alias.csv"],{},project);
+  assert.throws(()=>local(...named,"--dry-run"),/Symlinks/);
+  // Compare a complete editable set in a nested package, using an offline
+  // dataset larger than the ordinary fixed-input limit.
+  {
+    const cacheDir = file("objects");
+    mkdirSync(cacheDir);
+    const corpus = Buffer.alloc(1048577, 7);
+    const sha = createHash("sha256").update(corpus).digest("hex");
+    const dataset = { path: data + "/large.bin", bytes: corpus.length, sha256: sha };
+    const evaluate = {
+      command: ["node", "-e", `
+        const fs = require("node:fs");
+        if (process.env.APTLLM_DATA_DIR || process.env.GITHUB_TOKEN) throw Error("Inherited host state");
+        const score = Number(fs.readFileSync("planner.dsl")) + Number(fs.readFileSync("second")) +
+          Number(process.env.BONUS) + fs.readFileSync("fixtures/large.bin")[0];
+        fs.writeFileSync("fixtures/large.bin","isolated");
+        console.log(JSON.stringify({ score }));
+      `],
+      cwd: "packages/routing", env: { BONUS: "2" },
+      editable: ["packages/routing/second"], datasets: [dataset],
+    };
+    const configure = profile => writeFileSync(join(project,"aptllm.json"),JSON.stringify({...fixed,evaluate:profile}));
+    configure(evaluate);
+    writeFileSync(join(project,evaluate.editable[0]),"3");
+    const profiled = (...args) => run(file("node_modules/.bin/aptllm"),args,
+      { APTLLM_DATA_DIR: cacheDir, GITHUB_TOKEN: "secret" }, project);
+    const single = (...args) => profiled("--challenge","default",...args);
+    assert.throws(()=>single("check"),/APTLLM_DATA_DIR/);
+    writeFileSync(join(cacheDir,sha),corpus);
+    const pin = JSON.parse(single("check")).benchmark;
+    assert.equal(JSON.parse(single("baseline")).score,16);
+    run(process.execPath,[join(pkg,"action.mjs")],
+      { APTLLM_DATA_DIR: cacheDir, GITHUB_OUTPUT: file("profile-result"), INPUT_CHALLENGE: "default" }, project);
+    assert(readFileSync(file("profile-result"), "utf8").includes("score=16\nbenchmark=" + pin + "\n"));
+    assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
+    const preview = profiled("setup","--all","--dry-run");
+    assert.match(preview,/Prepare pinned datasets/);
+    assert.match(preview,/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4/);
+    run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
+    run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
+      "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
+    writeFileSync(join(project,src),"9");
+    writeFileSync(join(project,evaluate.editable[0]),"6");
+    const result = JSON.parse(single("compare","--base","HEAD","--repeat","2"));
+    assert.equal(result.benchmark,pin);
+    assert.deepEqual(result.pairs.map(p=>[p.base.score,p.working.score]),[[16,24],[16,24]]);
+    assert.notEqual(result.baseSha256,result.workingSha256);
+    configure({...evaluate,env:{BONUS:"3"}});
+    assert.notEqual(JSON.parse(single("check")).benchmark,pin);
+    configure(evaluate);
+    corpus[0]++;
+    writeFileSync(join(cacheDir,sha),corpus);
+    for (const args of [["check"],["baseline"],["compare","--base","HEAD"]])
+      assert.throws(()=>single(...args),/SHA-256 mismatch/);
+    const updated = createHash("sha256").update(corpus).digest("hex");
+    writeFileSync(join(cacheDir,updated),corpus);
+    configure({...evaluate,datasets:[{...dataset,sha256:updated}]});
+    assert.notEqual(JSON.parse(single("check")).benchmark,pin);
+    for (const invalid of [{cwd:"../escape"},{editable:[src]},{env:{PATH:"."}},
+        {datasets:[{...dataset,path:src}]},{datasets:[{...dataset,path:"../cache"}]},
+        {editable:[data+"/alias.csv"]},{unknown:true}]) {
+      configure({...evaluate,...invalid});
+      assert.throws(()=>single("check"));
+    }
+  }
+  rmSync(project, {recursive:true});
+
   writeFileSync(file("solution.txt"), "7");
   writeFileSync(
     file("evaluate.mjs"),
@@ -164,6 +280,15 @@ try {
   assert.equal(lower.metric, "Loss");
   assert.equal(lower.direction, "min");
   assert(!existsSync(file(".github")));
+  const minimal = [...setup, "--manifest-only"];
+  const preview = cli(...minimal, "--dry-run");
+  assert.deepEqual(preview.split("\n").filter(l => /^(Create|Append)/.test(l)),
+    ["Create challenges/quality/aptllm.json"]);
+  assert(!existsSync(manifest));
+  cli(...minimal);
+  assert(!existsSync(file(".github")));
+  assert.equal(JSON.parse(cli("baseline")).score, 7);
+  assert.equal(JSON.parse(cli("check")).benchmark, trial.benchmark);
   cli(...setup);
   assert.match(cli(...setup), /Already configured/);
   assert.equal(JSON.parse(cli("list"))[0].name, "quality");
@@ -203,6 +328,13 @@ try {
     readFileSync(file(".git/index")), readFileSync(file("solution.txt")), readFileSync(manifest)];
   const state = before();
   const pair = JSON.parse(cli("compare", "--base", "HEAD", "--repeat", "2"));
+  const progress = spawnSync(file("node_modules/.bin/aptllm"),
+    ["compare","--base","HEAD","--repeat","2","--progress"], {cwd,encoding:"utf8"});
+  assert.equal(progress.status, 0);
+  assert.deepEqual(JSON.parse(progress.stdout), pair);
+  assert.deepEqual(progress.stderr.split("\n").filter(l => l.startsWith("Pair")).map(l => l.replace(/ [0-9]+ms$/, "")),
+    ["Pair 1/2 base start", "Pair 1/2 base finish", "Pair 1/2 working start", "Pair 1/2 working finish",
+     "Pair 2/2 working start", "Pair 2/2 working finish", "Pair 2/2 base start", "Pair 2/2 base finish"]);
   assert.equal(pair.benchmark, check.benchmark);
   assert.equal(pair.base, git("rev-parse", "HEAD").trim());
   assert.notEqual(pair.baseSha256, pair.workingSha256);
@@ -277,6 +409,29 @@ try {
   spec.solution = "link.txt";
   writeFileSync(manifest, JSON.stringify(spec));
   assert.throws(() => cli("check"), /symlink/i);
+  const workflow = file(".github/workflows/aptllm-report.yml");
+  const original = readFileSync(workflow);
+  const readme = readFileSync(file("README.md"));
+  cli("--challenge","second","setup","solution.txt","measure.mjs","min","fixed data.txt","--manifest-only");
+  assert.deepEqual(readFileSync(workflow),original);
+  assert.deepEqual(readFileSync(file("README.md")),readme);
+  writeFileSync(manifest,JSON.stringify({...spec,solution:"solution.txt"}));
+  assert.throws(() => cli("setup","--all"),/Preserving/);
+  assert.deepEqual(readFileSync(workflow),original);
+  rmSync(workflow);
+  assert.match(cli("setup","--all","--dry-run"),/Challenges: quality, second/);
+  assert(!existsSync(workflow));
+  cli("setup","--all");
+  const generated = readFileSync(workflow,"utf8");
+  const [evaluate, report] = generated.split("\n  report:");
+  assert(!evaluate.includes("id-token: write"));
+  assert.match(report,/id-token: write/);
+  assert.match(report,/repository: aptllm\/aptllm-cli/);
+  assert.match(report,/APTLLM_BENCHMARK:/);
+  assert.match(report,/APTLLM_CHALLENGE: "second"/);
+  assert(!generated.includes("pull_request"));
+  assert.match(cli("setup","--all"),/Already configured/);
+  assert.throws(()=>cli("--challenge","second","setup","--all"));
   console.log("Offline install, setup, scoring and Action checks passed");
 } finally {
   rmSync(cwd, { recursive: true, force: true });
