@@ -1,0 +1,25 @@
+{
+  "name": "@aptllm/cli",
+  "version": "0.3.1",
+  "description": "Discover, configure and measure repository benchmarks",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "aptllm": "./bin/aptllm.mjs"
+  },
+  "files": [
+    "bin/aptllm.mjs",
+    "bin/zod.mjs",
+    "kit/aptllm-evaluate.mjs",
+    "kit/aptllm-report.yml",
+    "kit/aptllm-report.ts",
+    "kit/run.mjs",
+    "ZOD-LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ]
+}

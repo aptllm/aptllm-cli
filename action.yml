@@ -1,0 +1,17 @@
+name: AptLLM benchmark
+description: Run a trusted evaluator from the checked-out repository and score its results locally.
+inputs:
+  challenge:
+    description: Challenge name from aptllm.json or challenges/NAME/aptllm.json
+    required: false
+    default: default
+outputs:
+  score:
+    description: Numeric scalar or aggregate score
+  result:
+    description: Evaluator JSON for a separate reporting job
+  benchmark:
+    description: Benchmark fingerprint for the fixed inputs and scoring contract
+runs:
+  using: node24
+  main: action.mjs
