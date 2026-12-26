@@ -434,6 +434,44 @@ try {
     reported,
     `score=7\nbenchmark=${check.benchmark}\nresult={"score":7}\n`,
   );
+  {
+    const originalManifest = readFileSync(manifest);
+    const originalEvaluator = readFileSync(file("evaluate.mjs"));
+    const program = `
+      import {readFileSync} from "node:fs";
+      const working = Number(readFileSync("solution.txt")) === 7;
+      const cases = working ? {privateB:1, privateA:0} : {privateA:1,privateB:0};
+      console.log(JSON.stringify({score:0.5, cases}));
+    `;
+    writeFileSync(file("evaluate.mjs"), program);
+    const compareCases = ["compare","--base","HEAD","--cases"];
+    const plain = JSON.parse(cli("compare","--base","HEAD"));
+    assert(!("cases" in plain.pairs[0]));
+    const checked = spawnSync(file("node_modules/.bin/aptllm"),
+      [...compareCases,"--repeat","2","--progress"], {cwd,encoding:"utf8"});
+    assert.equal(checked.status,0,checked.stderr);
+    assert(!/privateA|privateB/.test(checked.stdout+checked.stderr));
+    const details = JSON.parse(checked.stdout);
+    assert.equal(details.benchmark,plain.benchmark);
+    assert.equal(details.counts.tied,2);
+    for (const pair of details.pairs)
+      assert.deepEqual(pair.cases,{improved:1,regressed:1,unchanged:0});
+    writeFileSync(file("evaluate.mjs"),program.replace("privateA:0","privateA:1"));
+    const baseSpec = JSON.parse(originalManifest);
+    for (const direction of ["max","min"]) {
+      writeFileSync(manifest,JSON.stringify({...baseSpec,direction,evaluate:{command:baseSpec.evaluate}}));
+      const result = JSON.parse(cli(...compareCases));
+      assert.deepEqual(result.pairs[0].cases,{improved:+(direction==="max"),regressed:+(direction==="min"),unchanged:1});
+    }
+    writeFileSync(manifest,originalManifest);
+    writeFileSync(file("evaluate.mjs"),program.replace("privateB:1","privateX:1"));
+    assert.throws(()=>cli(...compareCases),/1 missing, 1 extra/);
+    for (const invalid of ['{"privateA":1,"private\\u0041":2}','{"privateA":null}',"[]","{}"]) {
+      writeFileSync(file("evaluate.mjs"),"console.log("+JSON.stringify('{"score":1,"cases":'+invalid+'}')+")");
+      assert.throws(()=>cli(...compareCases),err=>/case/i.test(err.stderr)&&!err.stderr.includes("privateA"));
+    }
+    writeFileSync(file("evaluate.mjs"),originalEvaluator);
+  }
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
   assert.equal(JSON.parse(cli("compare","--base","HEAD","--dry-run")).dryRun, true);

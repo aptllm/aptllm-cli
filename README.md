@@ -254,3 +254,9 @@ In development builds, an optional root `aptllm.project.json` can recommend a st
 `aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
 
 Run `aptllm check --group quick` or `aptllm baseline --group full` to select a group. Names must be distinct within each group. The file is limited to 32 KiB and cannot be a symlink. Guidance leaves fingerprints, `--all` validation, workflow coverage and publication settings unchanged.
+
+## Check the cases behind the average
+
+In development builds, run `aptllm compare --base HEAD --cases` when your evaluator also emits a top-level `cases` object keyed by stable case identifiers. Each numeric value must follow the benchmark direction. The CLI reports improved, regressed and unchanged counts separately for each pair. It keeps the original score and verdict even if different cases move in opposite directions.
+
+Both sides must return the same distinct keys. Missing, extra or duplicate keys fail the comparison. Use 1 to 4,096 finite values with nonempty keys up to 256 bytes each. The evaluator output limit is 1 MiB. No extra evaluations run. The comparison summary omits case keys and values. Action results omit the case map. Keep sensitive material out of evaluator logs.

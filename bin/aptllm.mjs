@@ -1494,13 +1494,50 @@ function staged(name, raw, config, pin, candidate, fixtures, mode) {
     rmSync2(dir, { recursive: true, force: true });
   }
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress] [--dry-run]";
+// Parse validated JSON tokens as well as the object. JSON.parse alone loses
+// duplicate keys, including two spellings of the same escaped identifier.
+function caseMap(raw, data) {
+  const cases = data?.cases;
+  if (!cases || Array.isArray(cases) || typeof cases !== "object")
+    throw Error("Expected a cases object of numeric results");
+  const entries = Object.entries(cases);
+  if (!entries.length || entries.length > 4096 ||
+      entries.some(([key,value]) => !key.trim() || Buffer.byteLength(key) > 256 || !Number.isFinite(value)))
+    throw Error("Expected 1 to 4096 finite cases with nonempty keys up to 256 bytes");
+  let depth = 0, fields = 0, members = 0, inside = false;
+  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:|"(?:[^"\\]|\\.)*"|[{}\[\]]/g)) {
+    if (token === "{" || token === "[") depth++;
+    else if (token === "}" || token === "]") depth--;
+    else if (token.endsWith(":")) {
+      if (depth === 1) {
+        inside = JSON.parse(token.slice(0,-1)) === "cases";
+        if (inside) fields++;
+      } else if (depth === 2 && inside) members++;
+    }
+  }
+  if (fields !== 1 || members !== entries.length) throw Error("Duplicate case keys");
+  return new Map(entries);
+}
+function caseSummary(a,b,direction) {
+  let improved = 0, regressed = 0, unchanged = 0, missing = 0;
+  for (const [key,value] of a) {
+    if (!b.has(key)) { missing++; continue; }
+    const next = b.get(key);
+    if (next === value) unchanged++;
+    else if (direction === "min" ? next < value : next > value) improved++;
+    else regressed++;
+  }
+  const extra = b.size - (a.size - missing);
+  if (missing || extra) throw Error("Case keys differ (" + missing + " missing, " + extra + " extra)");
+  return { improved, regressed, unchanged };
+}
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--cases] [--progress] [--dry-run]";
 function compare(root, selected, args) {
   const { values } = parseArgs({
     args,
-    options: { "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { cases: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --dry-run to inspect solution hashes without executing the evaluator.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator.";
   const repeat = Number(values.repeat ?? 1);
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
@@ -1556,7 +1593,9 @@ function compare(root, selected, args) {
   if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
   if (identical && values.progress)
     console.error("Editable files match the base. Measuring repeatability only.");
-  const run = bytes => staged(name, raw, config, pin, bytes, fixtures, "compare");
+  const run = bytes => values.cases
+    ? evaluate(root, name, config, pin, "cases", bytes, fixtures)
+    : staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
   function difference(a, b, direction) {
@@ -1587,12 +1626,15 @@ function compare(root, selected, args) {
     const baseSide = () => side("base", original);
     const workingSide = () => side("working", candidate);
     const [a, b] = i % 2 ? [workingSide(), baseSide()].reverse() : [baseSide(), workingSide()];
+    const cases = values.cases ? caseSummary(a.caseValues, b.caseValues, config.direction) : undefined;
+    delete a.caseValues;
+    delete b.caseValues;
     const result = difference(a.score, b.score, config.direction);
     counts[result.verdict]++;
     const criteria = config.criteria?.map(({ name, direction }) => ({
       name, direction, ...difference(a.metrics[name], b.metrics[name], direction),
     }));
-    pairs.push({ base: a, working: b, ...result, criteria });
+    pairs.push({ base: a, working: b, ...result, criteria, cases });
   }
   if (counts.invalid) process.exitCode = 1;
   const regressedCriteria = [];
@@ -1801,7 +1843,7 @@ function verifyDatasets(profile, dir) {
 }
 
 function executeProfile(spec, env, candidate, fixtures) {
-  const profile = spec.evaluate;
+  const profile = Array.isArray(spec.evaluate) ? {command: spec.evaluate} : spec.evaluate;
   const dir = mkdtempSync(join(tmpdir(), "aptllm-profile-"));
   try {
     function stage(path, bytes) {
@@ -1866,7 +1908,7 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
     "SystemRoot",
   ])
     if (process.env[key]) env[key] = process.env[key];
-  const child = !Array.isArray(spec.evaluate) ? executeProfile(spec, env, candidate, fixtures) : spawnSync(
+  const child = mode === "cases" || !Array.isArray(spec.evaluate) ? executeProfile(spec, env, candidate, fixtures) : spawnSync(
     process.execPath,
     [fileURLToPath(new URL("../kit/run.mjs", import.meta.url))],
     { cwd: root, encoding: "utf8", env, timeout: spec.timeoutMs + 5000 },
@@ -1874,14 +1916,24 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
   if (child.error) throw child.error;
   if (child.status !== 0)
     throw Error(
-      action
+      mode === "cases" ? "Case evaluation failed. Review the evaluator locally." : action
         ? "Evaluator failed. Run aptllm baseline locally to diagnose."
         : child.stderr.slice(-1500),
     );
-  const result = submission.shape.result.parse(JSON.parse(child.stdout));
+  let data;
+  try { data = JSON.parse(child.stdout); }
+  catch { throw Error("Expected only JSON on evaluator stdout"); }
+  const caseValues = mode === "cases" ? caseMap(child.stdout, data) : undefined;
+  if (data && typeof data === "object") delete data.cases;
+  if (caseValues && Array.isArray(spec.evaluate)) {
+    const key = spec.seeds ? "samples" : spec.criteria ? "metrics" : "score";
+    data = { [key]: data[key] };
+  }
+  const result = submission.shape.result.parse(data);
   if (Buffer.byteLength(JSON.stringify(result)) > 65536)
     throw Error("Result exceeds report limit");
   const outcome = measure(spec, result);
+  if (caseValues) return { ...outcome, caseValues };
   if (mode === "compare") return outcome;
   if (outcome.score === null) throw Error(outcome.error);
   if (!action) return { ...info, ...outcome };
