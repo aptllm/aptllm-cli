@@ -8,10 +8,12 @@ Version 0.3.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptl
 
 ## Install
 
-From a fresh directory with GitHub CLI and Node.js 24 or later, run
+From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-gh release download v0.3.1 -R aptllm/aptllm-cli -p aptllm-cli-0.3.1.tgz -p SHA256SUMS
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.3.1
+curl -fsSLO "$release/aptllm-cli-0.3.1.tgz" &&
+curl -fsSLO "$release/SHA256SUMS" &&
 shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.3.1.tgz
 aptllm --version
 ```
