@@ -97,7 +97,7 @@ try {
   const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
   const schema = JSON.parse(local("schema"));
   assert(schema.required.includes("evaluate"));
-  assert.equal(schema.properties.inputs.maxItems,64);
+  assert.equal(schema.properties.inputs.anyOf[0].maxItems,64);
   assert.equal(schema.properties.inputs.uniqueItems,true);
   assert.equal(schema.properties.evaluate.anyOf[0].type,"array");
   const src = "packages/routing/planner.dsl";
@@ -471,6 +471,39 @@ try {
       assert.throws(()=>cli(...compareCases),err=>/case/i.test(err.stderr)&&!err.stderr.includes("privateA"));
     }
     writeFileSync(file("evaluate.mjs"),originalEvaluator);
+  }
+  {
+    const original = readFileSync(manifest);
+    const flat = JSON.parse(original);
+    const shared = "challenges/fixed.json";
+    const writeList = items => writeFileSync(file(shared),JSON.stringify(items));
+    const declare = extra => writeFileSync(manifest,JSON.stringify({...flat, inputs:{shared,extra}}));
+    writeList(flat.inputs);
+    declare([]);
+    const resolved = JSON.parse(cli("check"));
+    assert.equal(resolved.benchmark,check.benchmark);
+    assert.deepEqual(resolved.inputs,flat.inputs);
+    assert.equal(JSON.parse(cli("baseline")).score,7);
+    assert.deepEqual(JSON.parse(cli("compare","--base","HEAD","--dry-run")).inputs,flat.inputs);
+    assert.equal(JSON.parse(cli("compare","--base","HEAD")).benchmark,check.benchmark);
+    const resultPath = file("shared-output");
+    run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality", GITHUB_OUTPUT:resultPath});
+    assert.equal(readFileSync(resultPath,"utf8"),reported);
+    assert.throws(()=>cli("setup","--all","--dry-run"),/compatible Action pin/);
+    declare(["bench.go"]);
+    assert.deepEqual(JSON.parse(cli("check")).inputs,["bench.go",...flat.inputs]);
+    assert.notEqual(JSON.parse(cli("check")).benchmark,check.benchmark);
+    declare([]);
+    for (const invalid of [[shared],{shared},["solution.txt"],["../escape"],[],
+        [...flat.inputs,...flat.inputs],Array(65).fill("evaluate.mjs")]) {
+      writeList(invalid);
+      assert.throws(()=>cli("check"));
+    }
+    rmSync(file(shared));
+    symlinkSync("quality/aptllm.json",file(shared));
+    assert.throws(()=>cli("check"),/Symlinks/);
+    rmSync(file(shared));
+    writeFileSync(manifest,original);
   }
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
