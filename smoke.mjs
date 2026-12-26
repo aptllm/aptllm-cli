@@ -116,6 +116,10 @@ try {
   assert.deepEqual(fixed.inputs,[data+"/off peak.csv",data+"/peak.csv"]);
   assert.deepEqual(fixed.evaluate,JSON.parse(command));
   assert.deepEqual(JSON.parse(local("check","--all")).map(x=>x.challenge),["default","cost"]);
+  assert.deepEqual(JSON.parse(local("check","--only","cost")).map(x=>x.challenge),["cost"]);
+  assert.deepEqual(JSON.parse(local("baseline","--only","cost,default")).map(x=>x.score),[9,9]);
+  assert.throws(()=>local("check","--only","cost,missing"));
+  assert.throws(()=>local("baseline","--only","cost,cost"));
   assert.deepEqual(JSON.parse(local("baseline","--all")).map(x=>x.score),[9,9]);
   assert.throws(()=>local(...named,"--include","../outside"),/repository-relative/);
   assert.throws(()=>local(...named,"--include","missing"),/No tracked files/);
@@ -393,6 +397,11 @@ try {
     "console.log(JSON.stringify(" + JSON.stringify({ samples }) + "))",
   );
   assert.equal(JSON.parse(cli("baseline")).score, 2);
+  spec.criteria[0].min = 1.5;
+  writeFileSync(manifest, JSON.stringify(spec));
+  assert.throws(() => cli("baseline"), /seed 1: Outside limits/);
+  assert.throws(() => action(), /seed 1: Outside limits/);
+  assert.equal(readFileSync(output, "utf8"), reported);
   spec.criteria[0].min = 2;
   writeFileSync(manifest, JSON.stringify(spec));
   assert.throws(() => cli("compare", "--base", "HEAD"), (err) => {
@@ -431,6 +440,13 @@ try {
   assert.match(report,/APTLLM_CHALLENGE: "second"/);
   assert(!generated.includes("pull_request"));
   assert.match(cli("setup","--all"),/Already configured/);
+  cli("check","--all","--require-workflow");
+  const edited = generated.replaceAll('"second"', '"retired"');
+  writeFileSync(workflow,edited);
+  assert.throws(()=>cli("check","--all","--require-workflow"), /evaluate retired retired.*evaluate missing second.*report missing second/);
+  cli("check","--all");
+  cli("setup","--all","--dry-run");
+  assert.equal(readFileSync(workflow,"utf8"), edited);
   assert.throws(()=>cli("--challenge","second","setup","--all"));
   console.log("Offline install, setup, scoring and Action checks passed");
 } finally {

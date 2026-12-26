@@ -41,7 +41,14 @@ try {
     copyFileSync(source, target);
   }
   const [program, ...args] = spec.evaluate;
+  if (!Number.isSafeInteger(spec.timeoutMs) || spec.timeoutMs < 1 || spec.timeoutMs > 2147478647)
+    throw Error("Invalid timeoutMs");
+  const env = { APTLLM_CHALLENGE: name };
+  for (const key of ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG",
+    "JAVA_HOME", "GOROOT", "GOCACHE", "RUSTUP_HOME", "CARGO_HOME", "SystemRoot"])
+    if (process.env[key]) env[key] = process.env[key];
   const run = spawnSync(program, args, {
+    env,
     cwd,
     encoding: "utf8",
     input: "",
