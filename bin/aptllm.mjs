@@ -195,6 +195,10 @@ function opportunities(root, sizes) {
         3,
       ];
     if (!idea) continue;
+    // Dedicated tests are guard evidence, not allocation targets.
+    if (idea[0].startsWith("Reduce allocations in ") &&
+        /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|[._-](?:spec|tests?)\.[^.]+$/i.test(path))
+      continue;
     const [title, metric, evidence, guard, rank] = idea;
     suggestions.push({
       title,
@@ -1219,7 +1223,19 @@ function evaluate(root, name, spec, benchmark, mode) {
     direction: spec.direction,
     metric: spec.metric,
   };
-  if (mode === "check") return info;
+  if (mode === "check") {
+    if (spec.solution.endsWith(".rs")) {
+      for (const pin of ["rust-toolchain.toml", "rust-toolchain"]) {
+        if (!existsSync(join(root, pin))) continue;
+        if (!spec.inputs.includes(pin))
+          console.error(
+            "Hint: " + pin + " is absent from inputs. Staged Rust evaluation may use a different compiler. Declare the pin in inputs and preinstall the toolchain for offline runs.",
+          );
+        break;
+      }
+    }
+    return info;
+  }
   const action = mode === "action";
   const env = { APTLLM_CHALLENGE: name };
   for (const key of [

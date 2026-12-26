@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   readFileSync,
@@ -85,6 +85,26 @@ try {
   assert.equal(first.opportunities[0].path, "bench.go");
   assert.deepEqual(first.challenges, []);
   assert.match(first.next, /aptllm try/);
+  writeFileSync(file("test_search.py"), "def test_encode(): encode()");
+  writeFileSync(file("encoder.py"), "def encode(): pass\ndef test_encode(): encode()");
+  const paths = JSON.parse(cli("scan")).opportunities.map((item) => item.path);
+  assert(paths.includes("encoder.py") && !paths.includes("test_search.py"));
+  writeFileSync(file("encoder.rs"), "fn main() {}");
+  writeFileSync(file("rust-toolchain.toml"), '[toolchain]\nchannel="stable"');
+  const rust = (pins) => {
+    writeFileSync(file("aptllm.json"), JSON.stringify({
+      title: "Encode", timeoutMs: 10000, metric: "Bytes", direction: "min", solution: "encoder.rs",
+      inputs: ["evaluate.mjs", ...pins], evaluate: ["node", "evaluate.mjs"],
+    }));
+    const result = spawnSync(file("node_modules/.bin/aptllm"), ["check"], { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert(JSON.parse(result.stdout).benchmark);
+    return result.stderr;
+  };
+  assert.match(rust([]), /rust-toolchain.toml/);
+  assert.equal(rust(["rust-toolchain.toml"]), "");
+  for (const name of ["aptllm.json", "test_search.py", "encoder.py", "encoder.rs", "rust-toolchain.toml"])
+    rmSync(file(name));
   const setup = [
     "--challenge",
     "quality",
