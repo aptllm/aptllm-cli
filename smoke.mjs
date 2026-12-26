@@ -163,7 +163,7 @@ try {
     assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
     const preview = profiled("setup","--all","--dry-run");
     assert.match(preview,/Prepare pinned datasets/);
-    assert.match(preview,/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4/);
+    assert.match(preview,/aptllm-cli@d26fb42edaaa91daf60602acaddd90d11fdd42c1/);
     run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
     run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
       "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
@@ -453,6 +453,8 @@ try {
   assert(!evaluate.includes("id-token: write"));
   assert.match(report,/id-token: write/);
   assert.match(report,/repository: aptllm\/aptllm-cli/);
+  const actionPin = evaluate.match(/uses: aptllm\/aptllm-cli@([a-f0-9]{40})/)[1];
+  assert.equal(report.match(/ref: ([a-f0-9]{40})/)[1], actionPin);
   assert.match(report,/APTLLM_BENCHMARK:/);
   assert.match(report,/APTLLM_CHALLENGE: "second"/);
   assert(!generated.includes("pull_request"));
