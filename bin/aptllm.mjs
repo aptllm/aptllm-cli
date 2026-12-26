@@ -1015,12 +1015,15 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     const publish = endpoint || previousEndpoint;
     const brief =
       "\n## Choose the next experiment\n\nBefore claiming an idea, call `aptllm_brief` with the workspace, project, challenge and benchmark from discovery. Compare the cited trials and check current claims. A follow-up is a suggestion to review. When the recommendation includes `claim`, you can use it with `aptllm_claim` after approval.\n\nIf your PR tests a repository idea, copy the recommendation’s `pullRequestMarker` onto its own line in the PR description, for example `AptLLM-Idea: <64-character idea ID>`. This optional declaration links the PR to the idea. A missing link does not mean nobody tried it.\n";
+    const guided = base.replace("## Your first change", () => localGuide(name) + "\n## Your first change");
     const variants = [
+      guided + history + brief + publish,
       base + history + brief + publish,
       base + history + publish + brief,
       base + publish + history + brief,
     ];
     const known = [
+      guided + history + brief,
       local,
       base,
       base + history,
@@ -1353,12 +1356,40 @@ var trialUsage =
   "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
 var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
+aptllm [--challenge NAME] guide         Print a local contributor guide without writing files
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
 aptllm check --all [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
+function localGuide(name) {
+  const command = "aptllm --challenge " + name;
+  return [
+    "## Compare a local edit",
+    "",
+    "From the repository root, use the CLI with a trusted checkout. No account or upload is required.",
+    "",
+    "Copy this request to your agent.",
+    "",
+    "> Read the contributor instructions and `" + join5(folder(name), "aptllm.json").replaceAll("\\", "/") +
+      "`. Explain the objective, editable files, fixed inputs and correctness checks. Inspect the working tree and preserve existing edits. Propose a small change that helps users. Within my permissions, run the project tests and compare against the agreed base. Reject gains that break correctness. Report the base revision, solution hashes, benchmark fingerprint, changed inputs, scores, regressions and limitations. Leave the change local for review.",
+    "",
+    "Check the manifest first. After editing, preview the comparison. Existing unstaged edits count too.",
+    "",
+    "```sh",
+    command + " check",
+    command + " compare --base HEAD --dry-run",
+    "```",
+    "",
+    "If `identical` is true, both solutions match. Otherwise review the evaluator, prepare its runtime and run the project tests before measuring. Both sides use the working tree’s evaluator.",
+    "",
+    "```sh",
+    command + " compare --base HEAD --repeat 3 --progress",
+    "```",
+    "",
+  ].join("\n");
+}
 function inspect(name) {
   const root = process.cwd();
   const path = join5(folder(name), "aptllm.json");
@@ -1417,13 +1448,13 @@ function staged(name, raw, config, pin, candidate, fixtures, mode) {
     rmSync2(dir, { recursive: true, force: true });
   }
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress]";
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress] [--dry-run]";
 function compare(root, selected, args) {
   const { values } = parseArgs({
     args,
-    options: { base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --dry-run to inspect solution hashes without executing the evaluator.";
   const repeat = Number(values.repeat ?? 1);
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
@@ -1464,6 +1495,21 @@ function compare(root, selected, args) {
   }).map(([path]) => path);
   if (changedInputs.length)
     console.error("Using current benchmark. Changed or missing at base: " + changedInputs.join(", "));
+  const digest = files => {
+    const hash = createHash("sha256");
+    if (files.length === 1) return hash.update(files[0]).digest("hex");
+    editableFiles(config).forEach((path, i) => hash.update(JSON.stringify([path, files[i].length])).update(files[i]));
+    return hash.digest("hex");
+  };
+  const comparison = {
+    challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    metric: config.metric, direction: config.direction, base,
+    baseSha256: digest(original), workingSha256: digest(candidate),
+  };
+  const identical = comparison.baseSha256 === comparison.workingSha256;
+  if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
+  if (identical && values.progress)
+    console.error("Editable files match the base. Measuring repeatability only.");
   const run = bytes => staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
@@ -1502,18 +1548,8 @@ function compare(root, selected, args) {
     }));
     pairs.push({ base: a, working: b, ...result, criteria });
   }
-  const digest = files => {
-    const hash = createHash("sha256");
-    if (files.length === 1) return hash.update(files[0]).digest("hex");
-    editableFiles(config).forEach((path, i) => hash.update(JSON.stringify([path, files[i].length])).update(files[i]));
-    return hash.digest("hex");
-  };
   if (counts.invalid) process.exitCode = 1;
-  return {
-    challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
-    metric: config.metric, direction: config.direction, base,
-    baseSha256: digest(original), workingSha256: digest(candidate), counts, pairs,
-  };
+  return { ...comparison, counts, pairs };
 }
 function main() {
   const args = process.argv.slice(2);
@@ -1600,6 +1636,11 @@ function main() {
       evaluate(root, name, spec, benchmark, command, candidate, fixtures));
   }
   if (args.length) throw Error(help);
+  if (command === "guide") {
+    const name = choose(root, selected, "aptllm");
+    inspect(name);
+    return localGuide(name);
+  }
   if (command === "list") return list(root);
   if (!["check", "baseline", "action"].includes(command)) throw Error(help);
   const action = command === "action";

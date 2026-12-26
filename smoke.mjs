@@ -290,10 +290,19 @@ try {
     ["Create challenges/quality/aptllm.json"]);
   assert(!existsSync(manifest));
   cli(...minimal);
+  writeFileSync(file("AGENTS.md"), "Existing instructions");
+  const localHelp = cli("guide");
+  assert.match(localHelp, /challenges\/quality\/aptllm.json/);
+  assert.match(localHelp, /aptllm --challenge quality compare --base HEAD --dry-run/);
+  assert.match(localHelp, /Reject gains that break correctness/);
+  assert.equal(readFileSync(file("AGENTS.md"), "utf8"), "Existing instructions");
   assert(!existsSync(file(".github")));
   assert.equal(JSON.parse(cli("baseline")).score, 7);
   assert.equal(JSON.parse(cli("check")).benchmark, trial.benchmark);
   cli(...setup);
+  assert.match(cli(...setup), /Already configured/);
+  assert(readFileSync(file(".github/aptllm/quality.md"), "utf8").includes(localHelp.trim()));
+  cli(...setup, "--mcp-origin", "https://app.example.org");
   assert.match(cli(...setup), /Already configured/);
   assert.equal(JSON.parse(cli("list"))[0].name, "quality");
   const discovered = JSON.parse(cli("scan", ".")).challenges;
@@ -326,12 +335,19 @@ try {
   git("add", "solution.txt");
   git("-c", "user.name=CLI test", "-c", "user.email=test@example.org",
     "-c", "commit.gpgsign=false", "commit", "-qm", "Base solution");
+  const unchanged = JSON.parse(cli("compare","--base","HEAD","--dry-run"));
+  assert.equal(unchanged.identical, true);
+  assert(!("pairs" in unchanged));
   writeFileSync(file("solution.txt"), "7");
   git("add", "bench.go");
   const before = () => [git("show-ref", "--head"), git("remote", "-v"),
     readFileSync(file(".git/index")), readFileSync(file("solution.txt")), readFileSync(manifest)];
   const state = before();
+  const previewPair = JSON.parse(cli("compare","--base","HEAD","--dry-run"));
+  assert.equal(previewPair.identical, false);
   const pair = JSON.parse(cli("compare", "--base", "HEAD", "--repeat", "2"));
+  for (const key of ["benchmark","base","baseSha256","workingSha256","changedInputs"])
+    assert.deepEqual(previewPair[key], pair[key]);
   const progress = spawnSync(file("node_modules/.bin/aptllm"),
     ["compare","--base","HEAD","--repeat","2","--progress"], {cwd,encoding:"utf8"});
   assert.equal(progress.status, 0);
@@ -371,6 +387,7 @@ try {
   );
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
+  assert.equal(JSON.parse(cli("compare","--base","HEAD","--dry-run")).dryRun, true);
   assert.throws(() => cli("baseline"), (err) => {
     assert.equal(err.stdout, "");
     assert.match(err.stderr, /first cause\n.*\n.*bytes omitted.*\n.*\nlast cause/);
@@ -443,6 +460,9 @@ try {
   cli("check","--all","--require-workflow");
   const edited = generated.replaceAll('"second"', '"retired"');
   writeFileSync(workflow,edited);
+  cli("--challenge","second","guide");
+  assert.equal(readFileSync(file("AGENTS.md"), "utf8"), "Existing instructions");
+  assert.equal(readFileSync(workflow,"utf8"), edited);
   assert.throws(()=>cli("check","--all","--require-workflow"), /evaluate retired retired.*evaluate missing second.*report missing second/);
   cli("check","--all");
   cli("setup","--all","--dry-run");

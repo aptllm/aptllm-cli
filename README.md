@@ -101,6 +101,12 @@ aptllm compare --base HEAD --repeat 2
 - The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
 - Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
 
+## Give an agent a local task
+
+Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for a configured challenge. This works with custom CI and manifest-only setup. It leaves your repository, workflows and agent instructions untouched. Maintainers can add a line to their existing contributor guide such as “Run `aptllm --challenge NAME guide` from the repository root before measuring a change.”
+
+Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require a build newer than 0.5.0.
+
 ## Selecting checks and reviewing workflow changes
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
