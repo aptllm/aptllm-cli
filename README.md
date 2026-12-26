@@ -10,15 +10,13 @@ Version 0.5.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptl
 
 ## Install
 
-The latest published release is 0.4.0. The repository-wide commands below require the 0.5.0 development build. From this checkout, run `npm install --global --ignore-scripts .` for the development build.
-
-For 0.4.0, from a fresh directory with curl, shasum, npm and Node.js 24 or later, run
+From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.4.0
-curl -fsSLO "$release/aptllm-cli-0.4.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.5.0
+curl -fsSLO "$release/aptllm-cli-0.5.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.4.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.5.0.tgz
 aptllm --version
 ```
 
@@ -99,7 +97,7 @@ aptllm compare --base HEAD --repeat 2
 - Declare up to 15 extra editable text files, each up to 256 KiB. Compare reads the entire set from the base commit and the working tree. Every path must exist on both sides.
 - Declare up to 16 dataset objects totaling 8 GiB. A new digest selects a new dataset version. Check streams and verifies each object without running the evaluator. Every evaluation verifies a fresh copy before starting. Budget temporary disk space for the full dataset.
 - The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
-- This format requires the development CLI and updated hosted discovery. Until both ship, keep profiles off connected default branches. Generated workflows still pin an older Action, so setup refuses to generate them for profiles. Use the development CLI in an existing trusted job with a prepared cache. The single-file volunteer runner does not accept profiles.
+- Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
 
 ## Optional GitHub reporting
 
@@ -170,7 +168,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@v0.4.0
+      - uses: aptllm/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
         id: trial
         with:
           challenge: default

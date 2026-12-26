@@ -721,10 +721,8 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
-  if (specs.some(spec => !Array.isArray(spec.evaluate)))
-    throw Error("The pinned reporting Action cannot run execution profiles. Use local baseline or compare.");
   const workflow = ".github/workflows/aptllm-report.yml";
-  const pin = "62656599d2a9bfb2fe5ebc21291e5e3f17d87562";
+  const pin = "40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4";
   const lines = [
     "name: AptLLM repository measurements",
     "on:",
@@ -750,7 +748,7 @@ function repositorySetup(root, dryRun) {
     "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     "        with:",
     "          persist-credentials: false",
-    ...(specs.some(s => s.evaluate[0] === "bun") ? [
+    ...(specs.some(s => (s.evaluate.command ?? s.evaluate)[0] === "bun") ? [
       "      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
       "        with:",
       "          bun-version: 1.4.4",
@@ -805,6 +803,9 @@ function repositorySetup(root, dryRun) {
   return [
     dryRun ? "Preview only" : before === undefined ? "Created " + workflow : "Already configured",
     "Challenges: " + names.join(", "),
+    ...(specs.some(s => s.evaluate.datasets) ? [
+      "Prepare pinned datasets and set APTLLM_DATA_DIR in the evaluate job before measuring. The Action never downloads data.",
+    ] : []),
     "Review runtimes before merging. Dispatch manually before setting the variable to test CI without reporting.",
     "Set the repository variable APTLLM_PLATFORM_ORIGIN after linking to enable default branch reporting.",
     ...(dryRun ? ["Proposed " + workflow, content] : []),

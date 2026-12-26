@@ -157,7 +157,9 @@ try {
       { APTLLM_DATA_DIR: cacheDir, GITHUB_OUTPUT: file("profile-result"), INPUT_CHALLENGE: "default" }, project);
     assert(readFileSync(file("profile-result"), "utf8").includes("score=16\nbenchmark=" + pin + "\n"));
     assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
-    assert.throws(()=>profiled("setup","--all"),/pinned reporting Action/);
+    const preview = profiled("setup","--all","--dry-run");
+    assert.match(preview,/Prepare pinned datasets/);
+    assert.match(preview,/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4/);
     run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
     run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
       "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
