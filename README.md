@@ -2,6 +2,8 @@
 
 Measure a code change against a fixed benchmark locally or in GitHub Actions. You need Node.js 24+, npm and your evaluator's own toolchain. No AptLLM token or platform checkout is needed to measure a result.
 
+[Validate an existing challenge PR](REVIEW.md) from a clean checkout, including when an agent cannot write to the original repository.
+
 ## Challenge format
 
 Version 0.3.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
