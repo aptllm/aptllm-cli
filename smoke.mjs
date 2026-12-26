@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   writeFileSync,
   existsSync,
@@ -73,6 +74,56 @@ try {
       GITHUB_TOKEN: "sentinel",
     });
   assert.equal(cli("--version").trim(), pack.version);
+  // An unrelated project without Git metadata, supported source extensions,
+  // a package manager, or GitHub integration.
+  const project = file("model lab");
+  mkdirSync(join(project,"packages","routing","fixtures"),{recursive:true});
+  const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
+  const schema = JSON.parse(local("schema"));
+  assert(schema.required.includes("evaluate"));
+  assert.equal(schema.properties.inputs.maxItems,64);
+  assert.equal(schema.properties.inputs.uniqueItems,true);
+  assert.equal(schema.properties.evaluate.type,"array");
+  const src = "packages/routing/planner.dsl";
+  const data = "packages/routing/fixtures";
+  writeFileSync(join(project,src),"4");
+  writeFileSync(join(project,data,"peak.csv"),"10");
+  writeFileSync(join(project,data,"off peak.csv"),"5");
+  const program = "const fs=require('node:fs'); process.chdir('packages/routing'); " +
+    "const n=Number(fs.readFileSync('planner.dsl')); " +
+    "console.log(JSON.stringify({score:n+Number(fs.readFileSync('fixtures/'+process.argv[1]))}))";
+  const command = JSON.stringify(["node","-e",program,"off peak.csv"]);
+  const contract = [src,"min",data+"/off peak.csv","--command",command];
+  const trialScore = JSON.parse(local("try",...contract));
+  assert.equal(trialScore.score,9);
+  local("setup",...contract,"--manifest-only");
+  assert.equal(JSON.parse(local("baseline")).benchmark,trialScore.benchmark);
+  assert(!existsSync(join(project,".github")));
+  assert(!existsSync(join(project,".git")));
+  assert.throws(()=>local("try",src,"min","--command","node eval"),/JSON array/);
+  run("git",["init","-q"],{},project);
+  run("git",["add","packages"],{},project);
+  writeFileSync(join(project,data,"untracked.csv"),"9");
+  const named = ["--challenge","cost","setup",src,"min","--command",command,
+    "--include","packages/routing","--include",data,"--manifest-only"];
+  const previewCost = local(...named,"--dry-run");
+  assert.match(previewCost,/Fixed inputs: 2\/64, 3 bytes/);
+  assert(!previewCost.includes("untracked.csv"));
+  assert(!existsSync(join(project,"challenges")));
+  local(...named);
+  const fixed = JSON.parse(readFileSync(join(project,"challenges/cost/aptllm.json")));
+  assert.deepEqual(fixed.inputs,[data+"/off peak.csv",data+"/peak.csv"]);
+  assert.deepEqual(fixed.evaluate,JSON.parse(command));
+  assert.deepEqual(JSON.parse(local("check","--all")).map(x=>x.challenge),["default","cost"]);
+  assert.deepEqual(JSON.parse(local("baseline","--all")).map(x=>x.score),[9,9]);
+  assert.throws(()=>local(...named,"--include","../outside"),/repository-relative/);
+  assert.throws(()=>local(...named,"--include","missing"),/No tracked files/);
+  assert.throws(()=>local("--challenge","cost","baseline","--all"));
+  symlinkSync("peak.csv",join(project,data,"alias.csv"));
+  run("git",["add",data+"/alias.csv"],{},project);
+  assert.throws(()=>local(...named,"--dry-run"),/Symlinks/);
+  rmSync(project, {recursive:true});
+
   writeFileSync(file("solution.txt"), "7");
   writeFileSync(
     file("evaluate.mjs"),

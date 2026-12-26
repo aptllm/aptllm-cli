@@ -6,11 +6,13 @@ Measure a code change against a fixed benchmark locally or in GitHub Actions. Yo
 
 ## Challenge format
 
-Version 0.5.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME` or `APTLLM_CHALLENGE`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.5.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
-From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
+The latest published release is 0.4.0. The repository-wide commands below require the 0.5.0 development build. From this checkout, run `npm install --global --ignore-scripts .` for the development build.
+
+For 0.4.0, from a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
 release=https://github.com/aptllm/aptllm-cli/releases/download/v0.4.0
@@ -20,7 +22,42 @@ shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.4.
 aptllm --version
 ```
 
-## Connect a repository with existing CI
+## Use an existing project layout
+
+Keep source, test fixtures and measurement tools where they already live. Put a single `aptllm.json` at the root, or put only the manifests in `challenges/NAME/aptllm.json` for multiple objectives. All file paths are relative to the repository root, even for named challenges. A manifest works with any language whose evaluator can run a command and print JSON.
+
+For example, a route planner could keep its editable policy in a package, the scoring program in a shared tools directory and a fixed set of trips in a data directory.
+
+```json
+{
+  "title": "Reduce delivery distance",
+  "metric": "Total kilometers",
+  "direction": "min",
+  "solution": "packages/planner/policy.toml",
+  "inputs": ["tools/distance.py", "data/trips.csv"],
+  "evaluate": ["python3", "-I", "tools/distance.py", "data/trips.csv"],
+  "timeoutMs": 30000
+}
+```
+
+Run `aptllm check --all` before executing anything. After reviewing the code, use `aptllm baseline --all` locally or in any CI system. Both return JSON. Neither needs GitHub credentials. Select one challenge with `aptllm --challenge NAME baseline`. Use `aptllm schema` for editor integration. The CLI also checks paths, file sizes and scoring rules that JSON Schema cannot fully express.
+
+To create the example from the command line, preview this command, then remove `--dry-run` to write just the manifest.
+
+```sh
+aptllm setup packages/planner/policy.toml min tools/distance.py data/trips.csv \
+  --title 'Reduce delivery distance' --metric 'Total kilometers' \
+  --command '["python3","-I","tools/distance.py","data/trips.csv"]' \
+  --manifest-only --dry-run
+```
+
+`--command` accepts an executable and literal arguments as a JSON array. It replaces extension detection. List each required file explicitly, including the evaluator. Use a tool's own package or working-directory option when needed. The evaluator runs at the root of a temporary copy of the selected files and should print a result like `{"score":123.5}` to stdout. Send diagnostics to stderr. Install dependencies separately. This is trusted code execution.
+
+For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, excludes the solution, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
+
+The current contract measures one editable text file up to 256 KiB against up to 64 fixed files of at most 1 MiB each. The manifest and fixed files together must fit in 8 MiB. Paths use letters, digits, underscores, spaces, dots, slashes and hyphens. Symlinks and traversal are rejected. A project that needs a full checkout or external data should retain its native verification alongside this focused benchmark.
+
+## Optional GitHub reporting
 
 Run these commands at the repository root with CLI 0.5.0 or newer. Keep your existing tests and workflows.
 

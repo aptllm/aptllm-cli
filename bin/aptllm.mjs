@@ -81,9 +81,7 @@ function opportunities(root, sizes) {
       p,
     )
       ? 0
-      : /(?:^|[/_.-])(?:audio|parser|codec|search|rank|cache|compression|tokeniz\w*|diff|vad|resample)(?:[/_.-]|$)/i.test(
-            p,
-          )
+      : /(?:^|[/_.-])(?:test|tests|spec|specs)(?:[/_.-]|$)/i.test(p)
         ? 1
         : 2;
   candidates.sort(
@@ -106,7 +104,7 @@ function opportunities(root, sizes) {
     const stem = name.replace(/\.[^.]*$/, "");
     const risk = /\b[A-Z_]*(?:API_KEY|ACCESS_TOKEN|SECRET_KEY)\b/.test(text)
       ? "Review credentials and possible API costs before running."
-      : /\b(?:HF_HUB\w*|hf_hub|lmstudio\w*|live_eval|from_pretrained|EPICHORD_HF_HUB|cuda|CUDA|mlx_rs)\b/.test(
+      : /\b(?:(?:[A-Z0-9_]+_)?HF_HUB\w*|lmstudio\w*|live_eval|from_pretrained|cuda|mlx_rs)\b/i.test(
             text,
           )
         ? "Check model files, hardware and service requirements."
@@ -114,10 +112,10 @@ function opportunities(root, sizes) {
     let idea;
     if (/\bgungraun\b/.test(text) && /#\[library_benchmark\]/.test(text))
       idea = [
-        "Reduce dispatch or codec work",
+        "Reduce instructions in " + stem,
         "Instructions per fixed batch",
         "Gungraun benchmark",
-        "Compare base and candidate on Linux with the same Valgrind and toolchain. Preserve response tests.",
+        "Compare base and candidate on Linux with the same Valgrind and toolchain. Preserve correctness tests.",
         0,
       ];
     else if (
@@ -132,27 +130,11 @@ function opportunities(root, sizes) {
         "Choose one measured field and offline suite. Reserve unseen seeds for confirmation.",
         0,
       ];
-    else if (test && /\bresample\s*\(/.test(text) && /\bsnr\s*\(/i.test(text))
-      idea = [
-        "Reduce resampling memory",
-        "Allocated bytes",
-        "Signal quality tests",
-        "Fix sample rates and clip lengths. Require output length, signal quality and alias rejection.",
-        0,
-      ];
-    else if (test && /\bsplit_for_model\(|\bspeech_regions\(/.test(text))
-      idea = [
-        "Improve speech segmentation",
-        "Cuts inside speech",
-        "Speech boundary tests",
-        "Keep every sample covered and bound chunk size and overlap. Check on held-out recordings.",
-        1,
-      ];
-    else if (text.includes("--self-test") && /abba_schedule/.test(text))
+    else if (text.includes("--self-test") && /benchmark|timing|schedule|perf_counter/i.test(text))
       idea = [
         "Compare paired performance",
         "Median speedup",
-        "Paired timing receipts",
+        "Timing harness with a self-test",
         "Interleave baseline and candidate on one host and require output parity.",
         0,
       ];
@@ -193,6 +175,14 @@ function opportunities(root, sizes) {
         "Property or regression tests",
         "Fix the generation budget and count distinct valid cases against a trusted reference.",
         3,
+      ];
+    else if (test && !/(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|[._-](?:spec|tests?)\.[^.]+$/i.test(path))
+      idea = [
+        "Measure " + stem,
+        "Time per operation",
+        "Source with tests",
+        "Choose a representative operation and fixed inputs. Check behavior against the existing tests.",
+        4,
       ];
     if (!idea) continue;
     // Dedicated tests are guard evidence, not allocation targets.
@@ -561,7 +551,10 @@ var configSchema = z7.object({
   solution: file,
   inputs: z7.array(file).max(64),
   direction: z7.enum(["max", "min"]),
-  evaluate: z7.array(z7.string()).min(1),
+  evaluate: z7.array(z7.string()).min(1).refine(
+    args => !!args[0]?.trim() && args.every(arg => !arg.includes("\0")),
+    "Expected an executable followed by literal arguments",
+  ),
   timeoutMs: z7.number().int().positive(),
   ideas: z7.array(text2).max(32).optional(),
 });
@@ -583,7 +576,7 @@ var findingSchema = z7.object({
 
 // setup
 var usage =
-  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all [--dry-run]";
+  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
 var kit = (file) =>
   readFileSync3(new URL("../kit/" + file, import.meta.url), "utf8");
 function badge(name) {
@@ -634,17 +627,52 @@ function inspectChallenge(root, raw) {
   const pin = fingerprint(config, fixtures);
   return { config, paths, pin, candidate, fixtures };
 }
-function proposedChallenge(name, positionals, values) {
-  const [solution, evaluator, direction = "max", ...inputs] = positionals;
+// Expand only explicitly selected tracked files. Store literal paths so
+// hosted and offline evaluations hash exactly the same inputs.
+function trackedInputs(root, selectors, solution) {
+  const files = new Set();
+  for (const selector of selectors ?? []) {
+    const path = selector.replace(/\/$/, "");
+    if (!/^[-\w./ ]+$/.test(path) || path.split("/").some(part =>
+      ["", ".", "..", ".git", ".aptllm"].includes(part)))
+      throw Error("Use a repository-relative file or directory with --include");
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+    const result = spawnSync("git", ["--no-optional-locks", "--literal-pathspecs",
+      "-c", "core.fsmonitor=false", "ls-files", "--cached", "-z", "--", path],
+      { cwd: root, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    if (result.error || result.status !== 0)
+      throw Error("--include requires a Git checkout. You can also list individual inputs.");
+    if (!result.stdout) throw Error("No tracked files matched " + selector);
+    for (const file of result.stdout.split("\0")) {
+      if (!file || file === solution) continue;
+      if (/(?:^|\/)(?:\.env(?:\..*)?|credentials|secrets?)(?:\/|$)|\.(?:key|pem|p12|pfx)$/i.test(file))
+        throw Error("Sensitive path in --include. Narrow the selection.");
+      checkPath(root, file);
+      files.add(file);
+    }
+  }
+  return [...files].sort();
+}
+function proposedChallenge(root, name, positionals, values) {
+  const [solution, ...rest] = positionals;
+  const evaluator = values.command === undefined ? rest.shift() : undefined;
+  const [direction = "max", ...extra] = rest;
+  let command;
+  if (values.command !== undefined) {
+    try { command = JSON.parse(values.command); } catch {}
+    if (!Array.isArray(command) || typeof command[0] !== "string" || !command[0].trim() ||
+        !command.every(arg => typeof arg === "string" && !arg.includes("\0")))
+      throw Error("--command expects a JSON array of strings beginning with an executable");
+  }
+  const explicit = command ? extra : [evaluator, ...extra];
+  const expanded = trackedInputs(root, values.include, solution);
+  const inputs = [...explicit, ...expanded.filter(path => !explicit.includes(path))];
+  if (inputs.length > 64) throw Error("Selected " + inputs.length + " fixed inputs. Narrow the selection to 64 or fewer.");
   return {
-    title:
-      values.title ??
-      (name === "default" ? "Improve " + solution : name.replaceAll("-", " ")),
+    title: values.title ?? (name === "default" ? "Improve " + solution : name.replaceAll("-", " ")),
     metric: values.metric ?? "Score",
-    direction,
-    solution,
-    inputs: [evaluator, ...inputs],
-    ...evaluation(evaluator),
+    direction, solution, inputs,
+    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator)),
   };
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
@@ -757,6 +785,8 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       "no-badge": { type: "boolean" },
       title: { type: "string" },
       metric: { type: "string" },
+      command: { type: "string" },
+      include: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
   });
@@ -777,7 +807,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const [solution] = positionals;
   if (
     positionals.length === 1 ||
-    (!solution && (values.title || values.metric))
+    (!solution && (values.title || values.metric || values.command !== undefined || values.include))
   )
     throw Error(usageText);
   const name =
@@ -794,7 +824,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       );
   }
   if (solution) {
-    const config = proposedChallenge(name, positionals, values);
+    const config = proposedChallenge(root, name, positionals, values);
     create(
       manifest,
       JSON.stringify(config, null, 2) +
@@ -804,7 +834,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   }
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
-  const { config, paths, pin } = inspectChallenge(root, raw);
+  const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
   if (!manifestOnly) {
     const workflow = ".github/workflows/aptllm-report.yml";
     const previous = existing(root, workflow);
@@ -980,6 +1010,10 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     ...(values["dry-run"] && solution
       ? ["Proposed " + manifest, JSON.stringify(config, null, 2)]
       : []),
+    ...(values["dry-run"] ? [
+      "Fixed inputs: " + fixtures.length + "/64, " + fixtures.reduce((n, [, bytes]) => n + bytes.length, 0) + " bytes",
+      ...fixtures.map(([path, bytes]) => "  " + bytes.length + " bytes  " + path),
+    ] : []),
     "Benchmark " + pin,
     "Review " + manifest + (manifestOnly ? "" : " and the workflow") + ". No evaluator was run.",
     "Local check: " + cli + " --challenge " + name + " baseline",
@@ -1236,12 +1270,13 @@ function measure(data, result) {
 
 // main
 var trialUsage =
-  "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]";
+  "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
 var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
+aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
-aptllm [--challenge NAME] check         Validate a manifest and its files
+aptllm check --all                     Validate every local challenge\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
 function inspect(name) {
@@ -1261,6 +1296,8 @@ function trial(root, name, args) {
     options: {
       title: { type: "string" },
       metric: { type: "string" },
+      command: { type: "string" },
+      include: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
   });
@@ -1270,9 +1307,9 @@ function trial(root, name, args) {
       `
 Run trusted code in a temporary directory. Include all fixed files. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
     );
-  if (!["min", "max"].includes(positionals[2])) throw Error(trialUsage);
+  if (!["min", "max"].includes(positionals[values.command === undefined ? 2 : 1])) throw Error(trialUsage);
   const raw =
-    JSON.stringify(proposedChallenge(name, positionals, values), null, 2) +
+    JSON.stringify(proposedChallenge(root, name, positionals, values), null, 2) +
     `
 `;
   const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
@@ -1405,6 +1442,22 @@ function main() {
     return JSON.parse(
       readFileSync5(new URL("../package.json", import.meta.url), "utf8"),
     ).version;
+  if (command === "schema" && !args.length && !selected) {
+    const schema = z7.toJSONSchema(configSchema, { io: "input" });
+    schema.title = "AptLLM challenge";
+    schema.description = "Paths are relative to the repository root. Run aptllm check for file and scoring constraints.";
+    Object.assign(schema.properties.solution, {
+      description: "The one editable text file. All other declared files remain fixed.",
+    });
+    Object.assign(schema.properties.inputs, {
+      description: "Files staged beside the solution with their original directory structure.",
+      uniqueItems: true,
+    });
+    schema.properties.evaluate.description = "Executable and literal arguments. Runs in the staged root and prints a JSON result.";
+    schema.properties.timeoutMs.description = "Evaluator timeout in milliseconds.";
+    schema.properties.direction.description = "Use min for lower scores or max for higher scores.";
+    return schema;
+  }
   if (command === "compare") return compare(root, selected, args);
   if (command === "try") return trial(root, selected ?? "default", args);
   if (command === "setup")
@@ -1433,6 +1486,12 @@ function main() {
       opportunitiesLimited: proposed.limited,
       limited: limited || found.limited,
     };
+  }
+  if (["check", "baseline"].includes(command) && !selected && args.length === 1 && args[0] === "--all") {
+    const names = challengeNames(root);
+    if (!names.length) throw Error("No challenge manifests found");
+    const plans = names.map(name => ({ name, ...inspect(name) }));
+    return plans.map(({ name, spec, benchmark }) => evaluate(root, name, spec, benchmark, command));
   }
   if (args.length) throw Error(help);
   if (command === "list") return list(root);
