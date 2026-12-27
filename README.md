@@ -138,6 +138,10 @@ In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regression
 
 ## Selecting checks and reviewing workflow changes
 
+In this review build, repositories with more than 32 challenges can keep the full local suite and choose up to 32 for hosted import. Commit a root `aptllm.hosted.json` containing an ordered JSON array of unique existing names, for example `["default","quality"]`. Use `default` only for a root manifest. Omit the file for the original import behavior. An invalid selection blocks import. This option requires a compatible platform release.
+
+Use `aptllm check --hosted --validate` to require passing gates on the selection and `aptllm baseline --hosted` for trusted measurements. `check --all` still inspects all local manifests. `setup --all --dry-run` previews a workflow for the selected names. Reconcile existing workflows by hand and run `check --all --require-workflow`. Review every change to this file. Removing a name can remove its hosted listing after sync. Selection never grants public sharing or changes an installed workflow.
+
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
 
 When an editable file in one challenge is a fixed input in another, `check --all` warns on stderr. Compare each change separately or review `changedInputs` before attributing a score gain.

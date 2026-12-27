@@ -196,7 +196,7 @@ test("timeout stops the worker as well as its waiting parent", async (t) => {
   writeFileSync(join(cwd, "after-cleanup"), "1");
   if (process.platform === "win32") {
     const pid = Number(readFileSync(join(cwd, "started"), "utf8"));
-    assert.throws(() => process.kill(pid, 0), {code:"ESRCH"});
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   }
   await new Promise((done) => setTimeout(done, 1000));
   assert(!existsSync(join(cwd, "late")));
@@ -589,4 +589,45 @@ test("generated workflows require a validation-aware Action when tests are decla
   assert.equal(run("check", "--all", "--require-workflow").status, 1);
   writeFileSync(path, fresh);
   assert.equal(run("check", "--all", "--require-workflow").status, 0);
+});
+
+test("a repository can host a reviewed subset and still check its full suite", (t) => {
+  const { cwd, spec, write, run, ok } = stagedProject(t);
+  for (let i = 0; i < 33; i++) {
+    const prefix = "challenges/local-" + i;
+    mkdirSync(join(cwd, prefix), { recursive: true });
+    write(prefix + "/aptllm.json", JSON.stringify(spec));
+  }
+  assert.equal(run("setup", "--all", "--dry-run").status, 1);
+  write("aptllm.hosted.json", '["default","local-8"]');
+  assert.equal(ok("check", "--all").length, 34);
+  assert.equal(ok("list").length, 34);
+  assert.deepEqual(
+    ok("check", "--hosted", "--validate").map((c) => c.challenge),
+    ["default", "local-8"],
+  );
+  assert.equal(ok("baseline", "--hosted").length, 2);
+  const preview = run("setup", "--all", "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /Measure local-8/);
+  assert.doesNotMatch(preview.stdout, /Measure local-9/);
+  assert.equal(run("setup", "--all").status, 0);
+  const workflow = join(cwd, ".github/workflows/aptllm-report.yml");
+  const before = readFileSync(workflow, "utf8");
+  assert.equal(run("check", "--all", "--require-workflow").status, 0);
+  write("aptllm.hosted.json", '["default"]');
+  assert.equal(run("setup", "--all").status, 1);
+  assert.equal(run("check", "--all", "--require-workflow").status, 1);
+  assert.equal(readFileSync(workflow, "utf8"), before);
+  for (const bad of [
+    [],
+    ["default", "default"],
+    ["unknown"],
+    ["../cost"],
+    ["default", null],
+  ]) {
+    write("aptllm.hosted.json", JSON.stringify(bad));
+    assert.equal(run("check", "--all").status, 1);
+    assert.equal(run("setup", "--all", "--dry-run").status, 1);
+  }
 });

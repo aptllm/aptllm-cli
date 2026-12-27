@@ -765,10 +765,23 @@ function workflowCoverage(content, names, required = false, specs = []) {
   if (required) throw Error(message);
   console.error(message);
 }
+function hostedSelection(root, available) {
+  const path = "aptllm.hosted.json";
+  if (!lstatSync(join(root,path), {throwIfNoEntry:false})) return;
+  try {
+    const bytes = readInput(root,path,32768,"Selection exceeds 32 KiB");
+    return z.array(z.string().refine(name => available.includes(name)))
+      .min(1).max(32).refine(names => new Set(names).size === names.length)
+      .parse(JSON.parse(bytes));
+  } catch {
+    throw Error("Check aptllm.hosted.json. Use a regular file up to 32 KiB with a JSON array of 1 to 32 distinct existing names.");
+  }
+}
 function repositorySetup(root, dryRun) {
-  const names = challengeNames(root);
+  const available = challengeNames(root);
+  const names = hostedSelection(root, available) ?? available;
   if (!names.length) throw Error("No challenges found. Create a manifest first.");
-  if (names.length > 32) throw Error("Hosted repositories support up to 32 challenges");
+  if (names.length > 32) throw Error("Hosted repositories support up to 32 challenges. Select a subset in aptllm.hosted.json.");
   const specs = names.map(name => {
     const path = posix.join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
@@ -787,6 +800,7 @@ function repositorySetup(root, dryRun) {
   return [
     dryRun ? "Preview only" : before === undefined ? "Created " + workflow : "Already configured",
     "Challenges: " + names.join(", "),
+    ...(names.length < available.length ? ["Selected by aptllm.hosted.json. Remaining challenges stay local."] : []),
     ...(specs.some(s => s.evaluate.datasets) ? [
       "Prepare pinned datasets and set APTLLM_DATA_DIR in the evaluate job before measuring. The Action never downloads data.",
     ] : []),
@@ -817,7 +831,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       help: { type: "boolean" },
     },
   });
-  if (values.help) return usageText + "\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
+  if (values.help) return usageText + "\nsetup --all respects aptllm.hosted.json when present.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
   if (values.all) {
     if (selected || positionals.length || Object.keys(values).some(k => !["all", "dry-run"].includes(k)))
       throw Error(usageText);
@@ -866,6 +880,9 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   if (!manifestOnly) {
     const workflow = ".github/workflows/aptllm-report.yml";
     const previous = existing(root, workflow);
+    const hosted = hostedSelection(root,[...new Set([...challengeNames(root),name])]);
+    if (hosted && !hosted.includes(name))
+      throw Error("Challenge outside aptllm.hosted.json. Use --manifest-only or review the hosted selection.");
     const content = workflowContent([name], [config], true);
     if (previous !== undefined && previous !== content &&
         previous !== workflowContent([name], [config]))
@@ -1771,6 +1788,7 @@ async function main() {
     if (command === "check" || command === "baseline") {
       const usage = [
         "aptllm [--challenge NAME] " + command,
+        "aptllm " + command + " --hosted   Select the names in aptllm.hosted.json",
         "aptllm " + command + " --only NAME,NAME",
         "aptllm " + command + " --group NAME",
       ];
@@ -1825,6 +1843,9 @@ async function main() {
     }
     const names = challengeNames(dir);
     const project = projectGuide(dir, names);
+    let hosted;
+    try { hosted = hostedSelection(dir, names); }
+    catch (error) { console.error(error.message); }
     let starter;
     if (project.starter) {
       try {
@@ -1834,7 +1855,7 @@ async function main() {
       }
     }
     return {
-      starter, groups: project.groups,
+      starter, groups: project.groups, hosted,
       files: sizes.size,
       ...(!names.length && {
         next: 'Review or write an evaluator that prints only JSON like {"score":7}. Run aptllm try --help to test it before setup.',
@@ -1869,11 +1890,14 @@ async function main() {
     reporting = scopes?.[0].split(",");
   }
   const all = checkAll || (args.length === 1 && args[0] === "--all");
+  const hosted = args.length === 1 && args[0] === "--hosted";
   const grouped = args.length === 2 && args[0] === "--group";
-  const subset = grouped || (args.length === 2 && args[0] === "--only");
+  const subset = hosted || grouped || (args.length === 2 && args[0] === "--only");
   if (["check", "baseline"].includes(command) && !selected && (all || subset)) {
     const available = challengeNames(root);
-    let names = all ? available : args[1].split(",");
+    const selection = hosted || checkAll ? hostedSelection(root,available) : undefined;
+    if (hosted && !selection) throw Error("Declare a reviewed selection in aptllm.hosted.json or use --all.");
+    let names = hosted ? selection : all ? available : args[1].split(",");
     if (grouped) {
       const { groups } = projectGuide(root, available, true);
       if (!groups || !Object.hasOwn(groups, args[1])) throw Error("Unknown group. Run aptllm scan .");
@@ -1885,8 +1909,9 @@ async function main() {
     const plans = names.map(name => ({ name, ...inspect(name) }));
     if (all && command === "check") {
       if (reporting && (new Set(reporting).size !== reporting.length ||
-          reporting.some(name => !available.includes(name))))
+          reporting.some(name => !(selection ?? available).includes(name))))
         throw Error("Select existing reporting challenges once each. See aptllm list.");
+      reporting ??= selection;
       try {
         workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), reporting ?? names, strictWorkflow,
           plans.filter(p => !reporting || reporting.includes(p.name)).map(p => p.spec));
