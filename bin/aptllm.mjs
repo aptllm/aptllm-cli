@@ -1377,7 +1377,8 @@ function measure(data, result) {
 // main
 var trialUsage =
   "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
-var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
+var help = `aptllm --challenges-dir DIR --challenge NAME check|baseline|compare   Use one local manifest
+aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
 aptllm [--challenge NAME] guide         Print a local contributor guide without writing files
 aptllm schema                          Print JSON Schema for aptllm.json
@@ -1563,7 +1564,7 @@ function caseSummary(a,b,direction) {
   return { improved, regressed, unchanged };
 }
 const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--cases] [--progress] [--dry-run]";
-function compare(root, selected, args) {
+function compare(root, selected, args, localManifest) {
   const { values } = parseArgs({
     args,
     options: { cases: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
@@ -1573,7 +1574,7 @@ function compare(root, selected, args) {
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
   const name = choose(root, selected, "aptllm");
-  const manifest = join5(folder(name), "aptllm.json");
+  const manifest = localManifest ?? join5(folder(name), "aptllm.json");
   checkPath(root, manifest);
   const raw = readFileSync(manifest, "utf8");
   const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw);
@@ -1685,6 +1686,12 @@ function compare(root, selected, args) {
 }
 function main() {
   const args = process.argv.slice(2);
+  let challengesDir;
+  if (args[0] === "--challenges-dir") {
+    args.shift();
+    challengesDir = args.shift();
+    if (!challengesDir) throw Error("Expected a repository-relative challenges directory");
+  }
   let selected;
   if (args[0] === "--challenge") {
     args.shift();
@@ -1694,6 +1701,18 @@ function main() {
   }
   const command = args.shift();
   const root = process.cwd();
+  if (challengesDir) {
+    if (!selected || !["check","baseline","compare"].includes(command) || (command !== "compare" && args.length))
+      throw Error("Use --challenges-dir DIR --challenge NAME with check, baseline or compare only.");
+    const path = challengesDir + "/" + selected + "/aptllm.json";
+    checkPath(root, path);
+    if (command === "compare") return compare(root, selected, args, path);
+    const raw = readFileSync5(path, "utf8");
+    const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+    return command === "check"
+      ? evaluate(root, selected, config, pin, command, candidate, fixtures)
+      : staged(selected, raw, config, pin, candidate, fixtures, command);
+  }
   if (!command || command === "--help" || command === "-h") return help;
   if (command === "--version")
     return JSON.parse(

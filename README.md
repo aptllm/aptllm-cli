@@ -101,6 +101,10 @@ aptllm compare --base HEAD --repeat 2
 - The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
 - Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
 
+## Keep a challenge local
+
+Run `aptllm --challenges-dir .strategy --challenge local-bench check` to read `.strategy/local-bench/aptllm.json`. Use the same flags with `baseline` or `compare --base HEAD --dry-run`. Paths inside the manifest remain relative to the repository root. Keep the directory ignored in Git. This option does not change Git settings, install workflows or enable hosted discovery. A local manifest missing from the base will appear in `changedInputs`.
+
 ## Give an agent a local task
 
 Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for a configured challenge. This works with custom CI and manifest-only setup. It leaves your repository, workflows and agent instructions untouched. Maintainers can add a line to their existing contributor guide such as “Run `aptllm --challenge NAME guide` from the repository root before measuring a change.”

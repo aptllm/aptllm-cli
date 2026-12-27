@@ -406,6 +406,21 @@ try {
   git("add", "solution.txt");
   git("-c", "user.name=CLI test", "-c", "user.email=test@example.org",
     "-c", "commit.gpgsign=false", "commit", "-qm", "Base solution");
+  {
+    const localDir = file(".strategy/private");
+    mkdirSync(localDir,{recursive:true});
+    writeFileSync(join(localDir,"aptllm.json"),readFileSync(manifest));
+    const flags = ["--challenges-dir",".strategy","--challenge","private"];
+    const localPin = JSON.parse(cli(...flags,"check")).benchmark;
+    assert.equal(JSON.parse(cli(...flags,"baseline")).score,5);
+    assert.equal(JSON.parse(cli(...flags,"compare","--base","HEAD","--dry-run")).benchmark,localPin);
+    assert(!existsSync(file("challenges/private")));
+    for (const command of ["setup","action","scan"]) assert.throws(()=>cli(...flags,command));
+    for (const path of ["..","/tmp",".git"]) assert.throws(()=>cli("--challenges-dir",path,...flags.slice(2),"check"),/relative file paths/);
+    symlinkSync(".strategy",file("private-link"));
+    assert.throws(()=>cli("--challenges-dir","private-link",...flags.slice(2),"check"),/Symlinks/);
+    rmSync(file("private-link"));
+  }
   const unchanged = JSON.parse(cli("compare","--base","HEAD","--dry-run"));
   assert.equal(unchanged.identical, true);
   assert(!("pairs" in unchanged));
