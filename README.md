@@ -101,17 +101,33 @@ aptllm compare --base HEAD --repeat 2
 - The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
 - Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
 
+## Review staged dependencies
+
+`try` and `setup` remove a leading `./` from positional file paths. Both generate the same title from the challenge name or use “Improve” and the solution path for the default challenge. Set `--title` to override it. A positional Python evaluator becomes `python3 ./FILE`. With `--command`, each argument is literal. Different paths or interpreter flags can change the fingerprint. List script files and local imports in the fixed inputs.
+
+For standalone Rust evaluators the generated compiler command uses a literal edition in the root Cargo package or inherited workspace package. It falls back to 2021. Check the preview if a nested crate uses another edition. Cargo hints inspect simple literal member and exclusion lists. Review globs and custom targets manually. `excludedFromCargoWorkspace` marks benchmarks under explicitly excluded directories. Scanning never runs Cargo. Use `--include DIR` with `setup --dry-run` to review tracked files before staging. Keep the 64-input limit in mind.
+
+Use fresh build directories for paired measurements. Keep any warm development build separate for each checkout. Rebuild both revisions in clean directories before reporting a gain and run the owning project's tests. A cached report cannot establish that the current code passes.
+
+## Keep a challenge local
+
+Run `aptllm --challenges-dir .strategy --challenge local-bench check` to read `.strategy/local-bench/aptllm.json`. Use the same flags with `baseline` or `compare --base HEAD --dry-run`. Paths inside the manifest remain relative to the repository root. Keep the directory ignored in Git. This option does not change Git settings, install workflows or enable hosted discovery. A local manifest missing from the base will appear in `changedInputs`.
+
 ## Give an agent a local task
 
 Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for a configured challenge. This works with custom CI and manifest-only setup. It leaves your repository, workflows and agent instructions untouched. Maintainers can add a line to their existing contributor guide such as “Run `aptllm --challenge NAME guide` from the repository root before measuring a change.”
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
+Both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
+
 In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regressions under `regressedCriteria`. Each entry includes a one-based pair number and the metric names to review, including zero-weight metrics. Check these tradeoffs before accepting an overall gain. Invalid pairs still fail the command.
 
 ## Selecting checks and reviewing workflow changes
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
+
+When an editable file in one challenge is a fixed input in another, `check --all` warns on stderr. Compare each change separately or review `changedInputs` before attributing a score gain.
 
 After a rename, `check --all` and `setup --all --dry-run` warn on stderr about stale or missing challenge names in generated repository workflows. Use `aptllm check --all --require-workflow` in CI to require the generated workflow and matching literal challenge lists in both jobs. This checks the generator's layout only. Custom workflows can keep using ordinary checks. Review local changes before updating the file. These options require CLI 0.6.0 or later.
 
@@ -142,7 +158,7 @@ If there are no challenges yet, first run `aptllm --challenge quality setup solu
 
 ## Measure a change
 
-From your project root, run `aptllm scan .` to find installed challenges and other benchmark hints. The scan also returns up to eight opportunities with source paths, suggested metrics and correctness checks. These are static hints from up to 256 source files (8 MiB). Review dependencies, hardware and API costs even when there is no warning. Scanning executes no repository code. The commands shown for each manifest run from that project’s root. Use `check` first and skip setup for existing challenges. Review the evaluator before executing it. For example, if `evaluate.py` reads `solution.py` and prints only JSON like `{"score":7}` with higher scores winning, run
+From your project root, run `aptllm scan .` to find installed challenges and other benchmark hints. The scan also returns up to eight opportunities with source paths, suggested metrics and correctness checks. The scan inspects benchmark candidates first, then ordinary source files, then dedicated tests. `opportunitiesLimited` means the scan reached a source inspection limit (256 files or 8 MiB) with candidates left or found more than eight suggestions. `limited` tracks separate limits on file discovery and benchmark hints. Review dependencies, hardware and API costs even when there is no warning. Scanning executes no repository code. The commands shown for each manifest run from that project’s root. Use `check` first and skip setup for existing challenges. Review the evaluator before executing it. For example, if `evaluate.py` reads `solution.py` and prints only JSON like `{"score":7}` with higher scores winning, run
 
 ```sh
 aptllm try solution.py evaluate.py max
@@ -268,3 +284,24 @@ CLI 0.7.0 and later accept `"inputs": {"shared":"challenges/common.json","extra"
 Run `aptllm --challenge NAME check` or `aptllm --challenge NAME compare --base HEAD --dry-run` to review the expanded paths. Expansion sorts by ASCII path. An equivalent sorted flat list has the same fingerprint. Existing flat lists keep their original order. Review fingerprints before migrating unsorted lists. The declaration stays outside the evaluator directory. Shared input content affects every consuming fingerprint. The 64-input limit still applies after expansion.
 
 For connected repositories, confirm that your platform supports shared inputs before migrating. Run `aptllm setup --all --dry-run` and review the Action and sender revisions together. Existing workflows keep their pins. Preserve any reporting restrictions when updating them. Older CLI versions, standalone helpers and legacy runners require flat inputs.
+
+## Read native JSON reports in development builds
+
+For scalar benchmarks, use an execution profile with a numeric JSON Pointer and an explicit positive multiplier and unit.
+
+```json
+{
+  "command": ["python3", "evaluate.py"],
+  "result": { "pointer": "/scores/success", "scale": 100, "unit": "percent" }
+}
+```
+
+The command runs normally for each side. Only the selected numeric score enters the measurement. Missing values, strings and nonfinite results fail. Each selection field contributes to the fingerprint. Use compatible discovery and Action revisions before enabling this format. Keep existing scoring contracts for multi-criterion and seeded evaluations.
+
+To inspect two saved reports without executing an evaluator or installing a challenge, run this from their directory.
+
+```sh
+aptllm inspect-results base.json edit.json --pointer /scores/success --direction max --scale 100 --unit percent
+```
+
+Supply regular relative files up to 1 MiB each. The same conversion applies to both values. Verify source units and input equivalence yourself. This command reports file hashes, the delta and an unverified verdict. It cannot establish a verified pair, update a baseline or publish results.

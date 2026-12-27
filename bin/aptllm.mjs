@@ -26,7 +26,56 @@ var languages = new Map([
 function language(path) {
   return languages.get(path.match(/\.(\w+)$/)?.[1] ?? "");
 }
-function evaluation(path) {
+// Read only simple, literal Cargo declarations. Never run cargo metadata during discovery.
+function cargoHints(root) {
+  const empty = { members: [], exclude: [] };
+  const stat = lstatSync(join(root,"Cargo.toml"),{throwIfNoEntry:false});
+  if (!stat?.isFile() || stat.size > 262144) return empty;
+  const text = readFileSync(join(root,"Cargo.toml"),"utf8");
+  const sections = text.split(/^(?=\[)/m);
+  const workspace = sections.find(part => /^\[workspace\]/.test(part)) ?? "";
+  function paths(key) {
+    const value = workspace.match(new RegExp("^\\s*"+key+"\\s*=\\s*\\[([^\\]]*)\\]","m"))?.[1] ?? "";
+    return [...value.replace(/#.*/g,"").matchAll(/["']([-\w./*]+)["']/g)]
+      .map(m => m[1].replace(/^\.\//,"").replace(/\/$/,"")).filter(p => p && p !== ".");
+  }
+  const pkg = sections.find(part => /^\[package\]/.test(part));
+  const inherited = !pkg || /^\s*edition\.workspace\s*=\s*true\s*$/m.test(pkg);
+  const source = inherited ? sections.find(part => /^\[workspace\.package\]/.test(part)) : pkg;
+  const edition = source?.match(/^\s*edition\s*=\s*["'](2015|2018|2021|2024)["']\s*(?:#.*)?$/m)?.[1];
+  return { edition, members: paths("members"), exclude: paths("exclude") };
+}
+function stagingHints(root, spec) {
+  const command = spec.evaluate.command ?? spec.evaluate;
+  const staged = new Set([...editableFiles(spec), ...spec.inputs]);
+  if (command[0] === "cargo" && !spec.evaluate.cwd) {
+    if (!staged.has("Cargo.toml")) console.error("Check inputs for the Cargo manifest and lockfile.");
+    else {
+      const {members,exclude} = cargoHints(root);
+      const missing = members.filter(p => !p.includes("*") && !exclude.includes(p) && !staged.has(p+"/Cargo.toml"));
+      if (missing.length) console.error("Missing Cargo workspace member manifests in inputs: " + missing.slice(0,8).join(", "));
+      if (members.some(p=>p.includes("*"))) console.error("Check Cargo workspace member globs against the staged inputs.");
+      let paths;
+      try { paths = checkoutPaths(root); }
+      catch { console.error("Could not inspect Cargo source coverage. Review inputs manually."); }
+      if (paths) {
+        const missingSources = [...paths].filter(path => {
+          const match = path.match(/^((?:.*\/)?)(?:src|examples|benches)\/.*\.rs$/);
+          return match && !staged.has(path) && staged.has(match[1] + "Cargo.toml");
+        });
+        if (missingSources.length) console.error("Review Rust files omitted from inputs: " + missingSources.slice(0,5).map(p=>JSON.stringify(p)).join(", "));
+      }
+    }
+  }
+  if (spec.evaluate.cwd) return;
+  for (const arg of command) {
+    const path = arg.replace(/^\.\//,"");
+    if (staged.has(path) || !/^[\w./ -]+\.(?:py|[cm]?[jt]s|sh|rb|rs|go|swift)$/i.test(path)) continue;
+    try { checkPath(root,path); } catch { continue; }
+    console.error("Local command file " + path + " is absent from inputs. Include it explicitly when staging.");
+  }
+}
+function evaluation(path, root) {
   const file = "./" + path;
   const run = (...evaluate) => ({ evaluate, timeoutMs: 30000 });
   const compile = (compiler) => ({
@@ -59,7 +108,7 @@ function evaluation(path) {
     case "Go":
       return { evaluate: ["go", "run", file], timeoutMs: 120000 };
     case "Rust":
-      return compile("rustc --crate-name aptllm_measure --edition=2021 -O");
+      return compile("rustc --crate-name aptllm_measure --edition=" + (cargoHints(root).edition ?? "2021") + " -O");
     case "C":
       return compile("cc -std=c17 -O2");
     case "C++":
@@ -76,14 +125,12 @@ function opportunities(root, sizes) {
   const candidates = [...sizes.keys()].filter(
     (p) => language(p) && !p.startsWith("-"),
   );
-  const priority = (p) =>
-    /(?:^|[/_.-])(?:bench(?:marks?|es)?|eval|receipt|measure)(?:[/_.-]|$)/i.test(
-      p,
-    )
-      ? 0
-      : /(?:^|[/_.-])(?:test|tests|spec|specs)(?:[/_.-]|$)/i.test(p)
-        ? 1
-        : 2;
+  const dedicatedTest = /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|(?:^|[\/._-])(?:spec|tests?)\.[^.]+$/i;
+  const priority = (p) => {
+    if (dedicatedTest.test(p)) return 2;
+    if (/(?:^|[/_.-])(?:bench(?:marks?|es)?|eval|receipt|measure)(?:[/_.-]|$)/i.test(p)) return 0;
+    return /(?:^|[/_.-])(?:tests?|specs?)(?:[/_.-]|$)/i.test(p) ? 2 : 1;
+  };
   candidates.sort(
     (a, b) => priority(a) - priority(b) || a.localeCompare(b, "en"),
   );
@@ -176,7 +223,7 @@ function opportunities(root, sizes) {
         "Fix the generation budget and count distinct valid cases against a trusted reference.",
         3,
       ];
-    else if (test && !/(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|[._-](?:spec|tests?)\.[^.]+$/i.test(path))
+    else if (test && !dedicatedTest.test(path))
       idea = [
         "Measure " + stem,
         "Time per operation",
@@ -187,7 +234,7 @@ function opportunities(root, sizes) {
     if (!idea) continue;
     // Dedicated tests are guard evidence, not allocation targets.
     if (idea[0].startsWith("Reduce allocations in ") &&
-        /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|[._-](?:spec|tests?)\.[^.]+$/i.test(path))
+        dedicatedTest.test(path))
       continue;
     const [title, metric, evidence, guard, rank] = idea;
     suggestions.push({
@@ -550,8 +597,14 @@ const argv = z7.array(z7.string()).min(1).refine(
   args => !!args[0]?.trim() && args.every(arg => !arg.includes("\0")),
   "Expected an executable followed by literal arguments",
 );
+const resultSelection = z7.strictObject({
+  pointer: z7.string().max(512).regex(/^\/(?:[^~\p{Cc}]|~[01])*$/u),
+  scale: z7.number().positive(),
+  unit: z7.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Cf}]+$/u),
+});
 const execution = z7.strictObject({
   command: argv,
+  result: resultSelection.optional(),
   cwd: file.optional(),
   editable: z7.array(file).min(1).max(15).optional(),
   env: z7.record(
@@ -662,6 +715,7 @@ function inspectChallenge(root, raw) {
   }
   if (!Array.isArray(config.evaluate)) {
     const profile = config.evaluate;
+    if (profile.result && (config.criteria || config.seeds)) throw Error("A native result selector requires scalar scoring");
     if (config.volunteer) throw Error("Volunteer scoring requires an array command");
     if (profile.env) profile.env = Object.fromEntries(Object.entries(profile.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
     const datasets = profile.datasets ?? [];
@@ -723,7 +777,7 @@ function trackedInputs(root, selectors, solution) {
   return [...files].sort();
 }
 function proposedChallenge(root, name, positionals, values) {
-  const [solution, ...rest] = positionals;
+  const [solution, ...rest] = positionals.map(path => path.replace(/^\.\//,""));
   const evaluator = values.command === undefined ? rest.shift() : undefined;
   const [direction = "max", ...extra] = rest;
   let command;
@@ -738,10 +792,10 @@ function proposedChallenge(root, name, positionals, values) {
   const inputs = [...explicit, ...expanded.filter(path => !explicit.includes(path))];
   if (inputs.length > 64) throw Error("Selected " + inputs.length + " fixed inputs. Narrow the selection to 64 or fewer.");
   return {
-    title: values.title ?? (name === "default" ? "Improve " + solution : name.replaceAll("-", " ")),
+    title: values.title ?? (name === "default" ? "Improve " + solution : name[0].toUpperCase() + name.slice(1).replaceAll("-", " ")),
     metric: values.metric ?? "Score",
     direction, solution, inputs,
-    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator)),
+    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator, root)),
   };
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
@@ -784,6 +838,7 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
+  if (specs.some(spec => spec.evaluate.result)) throw Error("Native result selectors require a compatible Action pin");
   const workflow = ".github/workflows/aptllm-report.yml";
   const pin = "f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae";
   const lines = [
@@ -938,6 +993,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
+  stagingHints(root, config);
   if (!manifestOnly && config.sharedList) throw Error("Use setup --all for shared inputs or --manifest-only to skip workflow generation");
   if (!manifestOnly && !Array.isArray(config.evaluate)) throw Error("Execution profiles require --manifest-only");
   if (!manifestOnly) {
@@ -1223,9 +1279,9 @@ function inventory(root, includeIgnored) {
       }
       if (
         !entry.isFile() ||
-        !/\.(js|ts|jsx|tsx|mts|mjs|cjs|sh|cc|cxx|json|md|mdx|txt|css|html|svg|csv|py|rs|go|swift|java|cpp|c|h|rb|kt|vue|svelte)$/i.test(
+        (name !== "Cargo.toml" && !/\.(js|ts|jsx|tsx|mts|mjs|cjs|sh|cc|cxx|json|md|mdx|txt|css|html|svg|csv|py|rs|go|swift|java|cpp|c|h|rb|kt|vue|svelte)$/i.test(
           name,
-        ) ||
+        )) ||
         /^(package(-lock)?|tsconfig|aptllm|composer)\.json$|\.min\.|\.d\.ts$/.test(
           name,
         )
@@ -1379,9 +1435,11 @@ function measure(data, result) {
 // main
 var trialUsage =
   "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
-var help = `aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
+var help = `aptllm --challenges-dir DIR --challenge NAME check|baseline|compare   Use one local manifest
+aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
 aptllm [--challenge NAME] guide         Print a local contributor guide without writing files
+aptllm inspect-results BASE WORKING --pointer /path --direction min|max  Inspect unverified local JSON reports
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
@@ -1476,6 +1534,7 @@ function trial(root, name, args) {
     args,
     allowPositionals: true,
     options: {
+      challenge: { type: "string" },
       title: { type: "string" },
       metric: { type: "string" },
       command: { type: "string" },
@@ -1483,18 +1542,26 @@ function trial(root, name, args) {
       help: { type: "boolean" },
     },
   });
+  if (values.challenge !== undefined)
+    throw Error("Place --challenge before try. Use aptllm --challenge NAME try SOLUTION EVALUATOR min|max.");
   if (values.help)
     return (
       trialUsage +
       `
 Run trusted code in a temporary directory. Include all fixed files. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
     );
-  if (!["min", "max"].includes(positionals[values.command === undefined ? 2 : 1])) throw Error(trialUsage);
+  const direction = positionals[values.command === undefined ? 2 : 1];
+  if (!["min", "max"].includes(direction)) {
+    if (values.command !== undefined && ["min", "max"].includes(positionals[2]))
+      throw Error("Choose either a positional evaluator or --command. With --command, put min or max immediately after SOLUTION.");
+    throw Error("Expected a scoring direction. Use min for lower scores or max for higher scores.\n" + trialUsage);
+  }
   const raw =
     JSON.stringify(proposedChallenge(root, name, positionals, values), null, 2) +
     `
 `;
   const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+  stagingHints(root, config);
   return { ...staged(name, raw, config, pin, candidate, fixtures, "trial"), provisional: true };
 }
 function staged(name, raw, config, pin, candidate, fixtures, mode) {
@@ -1557,7 +1624,7 @@ function caseSummary(a,b,direction) {
   return { improved, regressed, unchanged };
 }
 const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--cases] [--progress] [--dry-run]";
-function compare(root, selected, args) {
+function compare(root, selected, args, localManifest) {
   const { values } = parseArgs({
     args,
     options: { cases: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
@@ -1567,7 +1634,7 @@ function compare(root, selected, args) {
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
   const name = choose(root, selected, "aptllm");
-  const manifest = join5(folder(name), "aptllm.json");
+  const manifest = localManifest ?? join5(folder(name), "aptllm.json");
   checkPath(root, manifest);
   const raw = readFileSync(manifest, "utf8");
   const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw);
@@ -1611,6 +1678,7 @@ function compare(root, selected, args) {
   };
   const comparison = {
     challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    ...(config.evaluate.result && {selection:config.evaluate.result}),
     ...(declaration && {sharedList: declaration[0], inputs: config.inputs}),
     metric: config.metric, direction: config.direction, base,
     baseSha256: digest(original), workingSha256: digest(candidate),
@@ -1624,13 +1692,6 @@ function compare(root, selected, args) {
     : staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
-  function difference(a, b, direction) {
-    if (a === null || b === null) return { delta: null, verdict: "invalid" };
-    const delta = b - a;
-    if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
-    const better = direction === "min" ? delta < 0 : delta > 0;
-    return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
-  }
   for (let i = 0; i < repeat; i++) {
     function side(label, bytes) {
       const start = performance.now();
@@ -1646,7 +1707,10 @@ function compare(root, selected, args) {
         return outcome;
       } catch (error) {
         log("failed");
-        throw error;
+        const hint = /error\[E(?:0308|0061|0599)\]/.test(error.message)
+          ? "\nBoth revisions use the working tree evaluator. If a signature changed, check that it can call both versions. Use a separate, labeled benchmark for a compatibility adapter."
+          : "";
+        throw Error("Pair " + (i + 1) + " " + label + " failed. " + error.message + hint, { cause: error });
       }
     }
     const baseSide = () => side("base", original);
@@ -1674,8 +1738,61 @@ function compare(root, selected, args) {
   }
   return { ...comparison, counts, pairs, regressedCriteria };
 }
+// Only own JSON members are addressable. No expressions or implicit conversions.
+function selectedScore(data, selection) {
+  let value = data;
+  for (const part of selection.pointer.slice(1).split("/")) {
+    const key = part.replaceAll("~1","/").replaceAll("~0","~");
+    if (value === null || typeof value !== "object" || !Object.hasOwn(value,key) ||
+        (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)))
+      throw Error("Missing report value at the selected JSON pointer");
+    value = value[key];
+  }
+  if (!Number.isFinite(value) || !Number.isFinite(value * selection.scale))
+    throw Error("Expected a finite numeric report value after scaling");
+  return value * selection.scale;
+}
+function difference(a, b, direction) {
+  if (a === null || b === null) return { delta: null, verdict: "invalid" };
+  const delta = b - a;
+  if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
+  const better = direction === "min" ? delta < 0 : delta > 0;
+  return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
+}
+function inspectResults(root, args) {
+  const {values,positionals} = parseArgs({args,allowPositionals:true,options:{
+    pointer:{type:"string"}, scale:{type:"string"}, unit:{type:"string"}, direction:{type:"string"},
+  }});
+  if (positionals.length !== 2 || !["min","max"].includes(values.direction) || !values.pointer)
+    throw Error("Use aptllm inspect-results BASE WORKING --pointer /path --direction min|max [--scale NUMBER --unit UNIT]");
+  const selection = resultSelection.parse({
+    pointer:values.pointer, scale:Number(values.scale ?? 1), unit:values.unit ?? "unknown",
+  });
+  function read(path) {
+    checkPath(root,path);
+    if (lstatSync(join(root,path)).size > 1048576) throw Error("Report exceeds 1 MiB");
+    const raw = readFileSync(join(root,path));
+    if (raw.length > 1048576) throw Error("Report exceeds 1 MiB");
+    let data;
+    try { data = JSON.parse(raw.toString("utf8")); }
+    catch { throw Error("Expected a JSON report"); }
+    return { score:selectedScore(data,selection), sha256:createHash("sha256").update(raw).digest("hex") };
+  }
+  const [base,working] = positionals.map(read);
+  return {
+    source:"saved reports", verification:"unverified", publicationEligible:false,
+    inputs:"unknown", sourceUnits:"unknown", selection, direction:values.direction, base, working,
+    ...difference(base.score,working.score,values.direction),
+  };
+}
 function main() {
   const args = process.argv.slice(2);
+  let challengesDir;
+  if (args[0] === "--challenges-dir") {
+    args.shift();
+    challengesDir = args.shift();
+    if (!challengesDir) throw Error("Expected a repository-relative challenges directory");
+  }
   let selected;
   if (args[0] === "--challenge") {
     args.shift();
@@ -1685,11 +1802,39 @@ function main() {
   }
   const command = args.shift();
   const root = process.cwd();
+  if (challengesDir) {
+    if (!selected || !["check","baseline","compare"].includes(command) || (command !== "compare" && args.length))
+      throw Error("Use --challenges-dir DIR --challenge NAME with check, baseline or compare only.");
+    const path = challengesDir + "/" + selected + "/aptllm.json";
+    checkPath(root, path);
+    if (command === "compare") return compare(root, selected, args, path);
+    const raw = readFileSync5(path, "utf8");
+    const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+    return command === "check"
+      ? evaluate(root, selected, config, pin, command, candidate, fixtures)
+      : staged(selected, raw, config, pin, candidate, fixtures, command);
+  }
   if (!command || command === "--help" || command === "-h") return help;
   if (command === "--version")
     return JSON.parse(
       readFileSync5(new URL("../package.json", import.meta.url), "utf8"),
     ).version;
+  if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
+    if (command === "list") return "aptllm list\nList installed challenges without running evaluators. No flags are required.";
+    if (command === "check" || command === "baseline") {
+      const usage = [
+        "aptllm [--challenge NAME] " + command,
+        "aptllm " + command + " --only NAME,NAME",
+        "aptllm " + command + " --group NAME",
+      ];
+      if (command === "check") usage.push(
+        "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
+        "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
+      );
+      else usage.push("aptllm baseline --all", "Run trusted evaluators locally. Review their commands and data requirements first.");
+      return usage.join("\n");
+    }
+  }
   if (command === "schema" && !args.length && !selected) {
     const schema = z7.toJSONSchema(configSchema, { io: "input" });
     schema.title = "AptLLM challenge";
@@ -1706,6 +1851,7 @@ function main() {
     schema.properties.direction.description = "Use min for lower scores or max for higher scores.";
     return schema;
   }
+  if (command === "inspect-results" && !selected) return inspectResults(root,args);
   if (command === "compare") return compare(root, selected, args);
   if (command === "try") return trial(root, selected ?? "default", args);
   if (command === "setup")
@@ -1717,6 +1863,11 @@ function main() {
     const { sizes, limited } = inventory(dir, includeIgnored);
     const proposed = opportunities(dir, sizes);
     const found = benchmarks(dir, sizes);
+    if (sizes.has("Cargo.toml")) {
+      const {exclude} = cargoHints(dir);
+      for (const item of found.items)
+        if (exclude.some(path => item.path.startsWith(path + "/"))) item.excludedFromCargoWorkspace = true;
+    }
     const names = challengeNames(dir);
     const project = projectGuide(dir, names);
     let starter;
@@ -1787,6 +1938,22 @@ function main() {
       }
     }
     const plans = names.map(name => ({ name, ...inspect(name) }));
+    if (checkAll) {
+      const editors = new Map();
+      for (const {name, spec} of plans) {
+        for (const path of editableFiles(spec)) {
+          if (!editors.has(path)) editors.set(path, []);
+          editors.get(path).push(name);
+        }
+      }
+      for (const {name, spec} of plans) {
+        const overlap = spec.inputs.filter(path => editors.has(path));
+        if (!overlap.length) continue;
+        const sources = new Set(overlap.flatMap(path => editors.get(path)));
+        console.error("Editing " + [...sources].join(", ") + " changes fixed inputs for " + name +
+          " (" + overlap.join(", ") + "). Compare changes separately or review changedInputs.");
+      }
+    }
     if (command === "baseline")
       for (const { spec } of plans) verifyDatasets(spec.evaluate);
     return plans.map(({ name, spec, benchmark, candidate, fixtures }) =>
@@ -1901,9 +2068,11 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
   if (!Array.isArray(spec.evaluate)) {
     info.editable = editableFiles(spec);
     info.cwd = spec.evaluate.cwd ?? ".";
+    if (spec.evaluate.result) info.selection = spec.evaluate.result;
     info.datasets = spec.evaluate.datasets ?? [];
   }
   if (mode === "check") {
+    stagingHints(root, spec);
     if (spec.sharedList) Object.assign(info,{sharedList:spec.sharedList, inputs:spec.inputs});
     verifyDatasets(spec.evaluate);
     if (spec.solution.endsWith(".rs")) {
@@ -1945,13 +2114,15 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
     throw Error(
       mode === "cases" ? "Case evaluation failed. Review the evaluator locally." : action
         ? "Evaluator failed. Run aptllm baseline locally to diagnose."
-        : child.stderr.slice(-1500),
+        : child.stderr.slice(-1500).trimEnd() + (/ENOENT|ModuleNotFoundError|No such file or directory|Errno 2/.test(child.stderr)
+          ? "\nCheck inputs for missing evaluator files and local dependencies. Only declared files are staged." : ""),
     );
   let data;
   try { data = JSON.parse(child.stdout); }
   catch { throw Error("Expected only JSON on evaluator stdout"); }
   const caseValues = mode === "cases" ? caseMap(child.stdout, data) : undefined;
-  if (data && typeof data === "object") delete data.cases;
+  if (spec.evaluate.result) data = {score:selectedScore(data,spec.evaluate.result)};
+  else if (data && typeof data === "object") delete data.cases;
   if ((caseValues || spec.sharedList) && Array.isArray(spec.evaluate)) {
     const key = spec.seeds ? "samples" : spec.criteria ? "metrics" : "score";
     data = { [key]: data[key] };

@@ -92,9 +92,54 @@ try {
   assert.equal(cli("--version").trim(), pack.version);
   // An unrelated project without Git metadata, supported source extensions,
   // a package manager, or GitHub integration.
+  {
+    const workspace = file("scan-budget");
+    for (const dir of ["tests","src/a","src/b","src/core"]) mkdirSync(join(workspace,dir),{recursive:true});
+    const scan = () => JSON.parse(run(file("node_modules/.bin/aptllm"),["scan","."],{},workspace));
+    const source = "fn parse() {} #[test] fn roundtrip() { parse(); }";
+    for (const dir of ["a","b"]) writeFileSync(join(workspace,"src",dir,"tests.rs"),source);
+    assert.deepEqual(scan().opportunities,[]);
+    for (let i=0;i<260;i++) writeFileSync(join(workspace,"tests",i+".rs"),source);
+    for (let i=0;i<5;i++) writeFileSync(join(workspace,"src/core",i+".rs"),source);
+    const result = scan();
+    assert.equal(result.opportunitiesLimited,true);
+    assert.equal(result.opportunities.length,5);
+    assert(result.opportunities.every(item=>item.path.startsWith("src/core/")));
+  }
+  {
+    const dir = file("cargo-preview");
+    mkdirSync(join(dir,"tools/benches"),{recursive:true});
+    const put = (path,text) => writeFileSync(join(dir,path),text);
+    put("Cargo.toml",'[package]\nname="measure"\nedition="2024"\n[workspace]\nmembers = [\n"a", "b", "c"\n]\nexclude = ["tools"]');
+    put("solution.rs","pub fn solve() {}");
+    put("tools/benches/measure.rs","fn main() {}");
+    const invoke = (...args) => spawnSync(file("node_modules/.bin/aptllm"),args,{cwd:dir,encoding:"utf8"});
+    const preview = invoke("setup","./solution.rs","./tools/benches/measure.rs","min","--manifest-only","--dry-run");
+    assert.equal(preview.status,0,preview.stderr);
+    assert.match(preview.stdout,/--edition=2024/);
+    assert.equal(JSON.parse(invoke("scan",".").stdout).benchmarks[0].excludedFromCargoWorkspace,true);
+    const partial = invoke("setup","solution.rs","min","Cargo.toml","--command",'["cargo","bench"]',"--manifest-only","--dry-run");
+    assert.equal(partial.status,0,partial.stderr);
+    assert.match(partial.stderr,/workspace member manifests in inputs: a, b, c/);
+    put("score.mjs",'console.log(JSON.stringify({score:1}));');
+    const args = ["solution.rs","min","--command",'["node","score.mjs"]'];
+    assert.match(invoke("setup",...args,"--manifest-only","--dry-run").stderr,/score.mjs is absent from inputs/);
+    put("score.mjs",'import {readFileSync} from "node:fs"; readFileSync("missing.txt");');
+    const failure = invoke("try","solution.rs","score.mjs","min");
+    assert.notEqual(failure.status,0);
+    assert.match(failure.stderr,/Check inputs/);
+  }
   const project = file("model lab");
   mkdirSync(join(project,"packages","routing","fixtures"),{recursive:true});
   const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
+  for (const flag of ["--help", "-h"]) {
+    assert.match(local("check",flag),/check --all .*--report-only .*--require-workflow/);
+    assert.match(local("baseline",flag),/baseline --only .*\naptllm baseline --group .*\naptllm baseline --all/);
+    assert.match(local("list",flag),/^aptllm list\n/);
+  }
+  assert.throws(()=>local("try","--challenge","x","solve.py","eval.py","min"),/--challenge before try/);
+  assert.throws(()=>local("try","solve.py","eval.py"),/Expected a scoring direction/);
+  assert.throws(()=>local("try","solve.py","eval.py","min","--command","[]"),/either a positional evaluator or --command/);
   const schema = JSON.parse(local("schema"));
   assert(schema.required.includes("evaluate"));
   assert.equal(schema.properties.inputs.anyOf[0].maxItems,64);
@@ -384,6 +429,21 @@ try {
   git("add", "solution.txt");
   git("-c", "user.name=CLI test", "-c", "user.email=test@example.org",
     "-c", "commit.gpgsign=false", "commit", "-qm", "Base solution");
+  {
+    const localDir = file(".strategy/private");
+    mkdirSync(localDir,{recursive:true});
+    writeFileSync(join(localDir,"aptllm.json"),readFileSync(manifest));
+    const flags = ["--challenges-dir",".strategy","--challenge","private"];
+    const localPin = JSON.parse(cli(...flags,"check")).benchmark;
+    assert.equal(JSON.parse(cli(...flags,"baseline")).score,5);
+    assert.equal(JSON.parse(cli(...flags,"compare","--base","HEAD","--dry-run")).benchmark,localPin);
+    assert(!existsSync(file("challenges/private")));
+    for (const command of ["setup","action","scan"]) assert.throws(()=>cli(...flags,command));
+    for (const path of ["..","/tmp",".git"]) assert.throws(()=>cli("--challenges-dir",path,...flags.slice(2),"check"),/relative file paths/);
+    symlinkSync(".strategy",file("private-link"));
+    assert.throws(()=>cli("--challenges-dir","private-link",...flags.slice(2),"check"),/Symlinks/);
+    rmSync(file("private-link"));
+  }
   const unchanged = JSON.parse(cli("compare","--base","HEAD","--dry-run"));
   assert.equal(unchanged.identical, true);
   assert(!("pairs" in unchanged));
@@ -508,6 +568,67 @@ try {
     rmSync(file(shared));
     writeFileSync(manifest,original);
   }
+  {
+    const oldSpec = readFileSync(manifest);
+    const oldEval = readFileSync(file("evaluate.mjs"));
+    const command = ["node","evaluate.mjs"];
+    const result = {pointer:"/scores/a~1b~0/0",scale:100,unit:"percent"};
+    const configure = definition => writeFileSync(manifest,JSON.stringify({
+      ...JSON.parse(oldSpec),evaluate:{command,result:definition},
+    }));
+    writeFileSync(file("evaluate.mjs"),`
+      import {readFileSync} from "node:fs";
+      const x = Number(readFileSync("solution.txt")) / 10;
+      console.log(JSON.stringify({scores:{"a/b~":[x]}, sensitive:"omit-me"}));
+    `);
+    configure(result);
+    const paired = JSON.parse(cli("compare","--base","HEAD"));
+    assert.equal(paired.pairs[0].base.score,50);
+    assert.equal(paired.pairs[0].working.score,70);
+    assert.equal(paired.pairs[0].delta,20);
+    const nativeOutput = file("native-output");
+    run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality",GITHUB_OUTPUT:nativeOutput});
+    assert.equal(readFileSync(nativeOutput,"utf8"),
+      "score=70\nbenchmark="+paired.benchmark+'\nresult={"score":70}\n');
+    for (const patch of [{scale:1},{unit:"fraction"},{pointer:"/scores"}]) {
+      configure({...result,...patch});
+      assert.notEqual(JSON.parse(cli("check")).benchmark,paired.benchmark);
+    }
+    for (const patch of [{scale:0},{pointer:"invalid"},{pointer:"/bad~2"}]) {
+      configure({...result,...patch});
+      assert.throws(()=>cli("check"));
+    }
+    configure(result);
+    writeFileSync(file("evaluate.mjs"),"process.exit(9)");
+    const args = ["inspect-results","base.json","edit.json","--pointer","/scores/x","--direction","max","--unit","percent","--scale","100"];
+    writeFileSync(file("base.json"),'{"scores":{"x":0.5}}');
+    writeFileSync(file("edit.json"),'{"scores":{"x":0.75},"sensitive":"omit-me"}');
+    const report = JSON.parse(cli(...args));
+    assert.equal(report.delta,25);
+    assert.equal(report.verification,"unverified");
+    assert.equal(report.publicationEligible,false);
+    assert.equal(report.inputs,"unknown");
+    assert(!JSON.stringify(report).includes("omit-me"));
+    for (const invalid of ["{}",'{"scores":{"x":"1"}}','{"scores":{"x":1e309}}']) {
+      writeFileSync(file("edit.json"),invalid);
+      assert.throws(()=>cli(...args),/Missing report|finite numeric/);
+    }
+    writeFileSync(file("evaluate.mjs"),oldEval);
+    writeFileSync(manifest,oldSpec);
+  }
+  writeFileSync(file("evaluate.mjs"), `import {readFileSync} from "node:fs";
+    if (Number(readFileSync("solution.txt")) === 7) {
+      console.error("error[E0308]: mismatched types");
+      process.exit(1);
+    }
+    console.log('{"score":5}');`);
+  assert.throws(() => cli("compare","--base","HEAD"), err => {
+    assert.equal(err.stdout,"");
+    assert.match(err.stderr,/Pair 1 working failed/);
+    assert.match(err.stderr,/error\[E0308\]/);
+    assert.match(err.stderr,/Both revisions use the working tree evaluator/);
+    return true;
+  });
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
   assert.equal(JSON.parse(cli("compare","--base","HEAD","--dry-run")).dryRun, true);
@@ -619,6 +740,13 @@ try {
   assert.equal(advisory.stderr, "");
   const secondPath = file("challenges/second/aptllm.json");
   const secondManifest = readFileSync(secondPath);
+  const other = JSON.parse(secondManifest);
+  writeFileSync(file("other.txt"),"2");
+  writeFileSync(secondPath,JSON.stringify({...other,solution:"other.txt",inputs:[...other.inputs,"solution.txt"]}));
+  const warning = spawnSync(file("node_modules/.bin/aptllm"), scoped, {cwd,encoding:"utf8"});
+  assert.equal(warning.status,0,warning.stderr);
+  assert.equal(JSON.parse(warning.stdout).length,2);
+  assert.match(warning.stderr,/Editing quality changes fixed inputs for second .*solution.txt/);
   writeFileSync(secondPath, "{}");
   assert.throws(() => cli(...scoped));
   writeFileSync(secondPath, secondManifest);
