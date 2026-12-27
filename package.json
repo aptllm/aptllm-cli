@@ -1,6 +1,6 @@
 {
   "name": "@aptllm/cli",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Discover, configure and measure repository benchmarks",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -14,6 +14,10 @@
   "files": [
     "bin/aptllm.mjs",
     "bin/zod.mjs",
+    "bin/supervise.mjs",
+    "bin/measurements.mjs",
+    "bin/review.mjs",
+    "bin/workflow.mjs",
     "kit/aptllm-evaluate.mjs",
     "kit/aptllm-report.yml",
     "kit/aptllm-report.ts",

@@ -5,6 +5,10 @@ inputs:
     description: Challenge name from aptllm.json or challenges/NAME/aptllm.json
     required: false
     default: default
+  hosted:
+    description: Require membership in the checked-out aptllm.hosted.json before running
+    required: false
+    default: "false"
 outputs:
   score:
     description: Numeric scalar or aggregate score
