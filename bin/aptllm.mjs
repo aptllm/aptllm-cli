@@ -738,8 +738,12 @@ function workflowCoverage(content, names, required = false, specs = []) {
   const issues = [];
   if (specs.some(needsValidationAction)) {
     const refs = [...content.matchAll(/^\s*-?\s*uses:\s*aptllm\/aptllm-cli@([^\s]+)/gm)];
-    if (!refs.length || refs.some(m => m[1] !== validationPin))
+    if (refs.length !== names.length || refs.some(m => m[1] !== validationPin))
       issues.push("review the Action pin for test, receipt and seed support");
+    const reporter = content.split(/^  report:\s*$/m)[1]?.split(/^  \S/m)[0] ?? "";
+    const checkouts = [...reporter.matchAll(/^          repository: aptllm\/aptllm-cli\r?\n          ref: (\S+)/gm)];
+    if (checkouts.length !== 1 || checkouts[0][1] !== validationPin)
+      issues.push("review the reporter pin alongside the Action");
   }
   // Inspect only the generated literal inputs. Never rewrite customized steps.
   for (const [job, key] of [["evaluate", "challenge"], ["report", "APTLLM_CHALLENGE"]]) {
@@ -788,10 +792,15 @@ function repositorySetup(root, dryRun) {
   });
   const workflow = ".github/workflows/aptllm-report.yml";
   const before = existing(root, workflow);
-  const manual = workflowContent(names, specs, true);
-  const content = before === manual ? manual : workflowContent(names, specs);
+  // Only carry forward the generator's unrestricted push trigger. A pin,
+  // challenge or runtime change must not widen a manual or custom schedule.
+  const normalized = before?.replaceAll("\r\n", "\n");
+  const push = workflowContent(names, specs);
+  const pushHeader = "name: AptLLM repository measurements\non:\n  push:\n  workflow_dispatch:\npermissions: {}\n";
+  const manual = normalized !== undefined && !normalized.startsWith(pushHeader);
+  const content = manual ? workflowContent(names, specs, true) : push;
   workflowCoverage(before, names, false, specs);
-  if (!dryRun && before !== undefined && before !== content)
+  if (!dryRun && normalized !== undefined && normalized !== content)
     throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
   if (!dryRun && before === undefined) {
     mkdirSync(dirname(join(root, workflow)), { recursive: true });
@@ -805,7 +814,7 @@ function repositorySetup(root, dryRun) {
       "Prepare pinned datasets and set APTLLM_DATA_DIR in the evaluate job before measuring. The Action never downloads data.",
     ] : []),
     "Review runtimes before merging. Dispatch manually before setting the variable to test CI without reporting.",
-    content === manual
+    manual
       ? "Manual dispatch only. Set APTLLM_PLATFORM_ORIGIN after linking to enable reporting."
       : "Set the repository variable APTLLM_PLATFORM_ORIGIN after linking to enable default branch reporting.",
     ...(dryRun ? ["Proposed " + workflow, content] : []),
@@ -1794,6 +1803,7 @@ async function main() {
       ];
       if (command === "check") usage.push(
         "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
+        "aptllm check --hosted [--require-workflow] [--validate]",
         "aptllm [--challenge NAME] check --validate [--reject FILE ...]",
         "Checks are static by default. --validate requires and runs trusted tests. --reject tests a known bad replacement for the primary solution after a passing control.",
         "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
@@ -1876,12 +1886,14 @@ async function main() {
   let strictWorkflow = false;
   let reporting;
   const checkAll = command === "check" && !selected && args.includes("--all");
-  if (checkAll) {
+  const checkHosted = command === "check" && !selected && args.includes("--hosted");
+  if (checkAll || checkHosted) {
+    const scopeFlag = checkAll ? "--all" : "--hosted";
     const { values } = parseArgs({
-      args: args.filter((_,i) => i !== args.indexOf("--all")),
+      args: args.filter((_,i) => i !== args.indexOf(scopeFlag)),
       options: {
         "require-workflow": { type: "boolean" },
-        "report-only": { type: "string", multiple: true },
+        ...(checkAll && {"report-only": { type: "string", multiple: true }}),
       },
     });
     strictWorkflow = !!values["require-workflow"];
@@ -1890,7 +1902,7 @@ async function main() {
     reporting = scopes?.[0].split(",");
   }
   const all = checkAll || (args.length === 1 && args[0] === "--all");
-  const hosted = args.length === 1 && args[0] === "--hosted";
+  const hosted = checkHosted || (args.length === 1 && args[0] === "--hosted");
   const grouped = args.length === 2 && args[0] === "--group";
   const subset = hosted || grouped || (args.length === 2 && args[0] === "--only");
   if (["check", "baseline"].includes(command) && !selected && (all || subset)) {
@@ -1907,7 +1919,7 @@ async function main() {
     if (new Set(names).size !== names.length || names.some(name => !available.includes(name)))
       throw Error("Select existing challenge names once each. See aptllm list.");
     const plans = names.map(name => ({ name, ...inspect(name) }));
-    if (all && command === "check") {
+    if (checkAll || checkHosted) {
       if (reporting && (new Set(reporting).size !== reporting.length ||
           reporting.some(name => !(selection ?? available).includes(name))))
         throw Error("Select existing reporting challenges once each. See aptllm list.");
@@ -1977,6 +1989,12 @@ async function main() {
   const name = action
     ? (process.env.INPUT_CHALLENGE ?? "default")
     : choose(root, selected, "aptllm");
+  if (action) {
+    const hostedInput = process.env.INPUT_HOSTED ?? "false";
+    if (!["false", "true"].includes(hostedInput)) throw Error("Expected hosted to be true or false.");
+    if (hostedInput === "true" && !hostedSelection(root, challengeNames(root))?.includes(name))
+      throw Error("Challenge outside aptllm.hosted.json. Review the selection and update the workflow.");
+  }
   const { spec, benchmark, candidate, fixtures } = inspect(name);
   return evaluate(
     root,

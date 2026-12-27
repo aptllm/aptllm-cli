@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { workflowContent } from "./bin/workflow.mjs";
 const pkg = import.meta.dirname;
 const cwd = mkdtempSync(join(tmpdir(), "aptllm-consumer-"));
 const file = (name) => join(cwd, name);
@@ -812,7 +813,11 @@ try {
   assert.throws(() => cli(...scoped), /evaluate retired second.*report retired second/);
   for (const scope of ["quality,quality", "retired", ""])
     assert.throws(() => cli("check","--all","--report-only",scope), /existing reporting/);
-  const subset = generated.replace(/^ *([a-z_]+|APTLLM_CHALLENGE): "second"$/gm, "");
+  // Leaving an empty step still invokes the Action with its default name.
+  const emptyStep = generated.replace(/^ *([a-z_]+|APTLLM_CHALLENGE): "second"$/gm, "");
+  writeFileSync(workflow, emptyStep);
+  assert.throws(() => cli(...scoped), /Action pin/);
+  const subset = workflowContent(["quality"], [spec]);
   writeFileSync(workflow, subset);
   assert.equal(JSON.parse(cli(...scoped)).length, 2);
   const advisory = spawnSync(file("node_modules/.bin/aptllm"), scoped.slice(0,-1), {cwd,encoding:"utf8"});

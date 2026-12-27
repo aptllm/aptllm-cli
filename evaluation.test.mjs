@@ -589,6 +589,54 @@ test("generated workflows require a validation-aware Action when tests are decla
   assert.equal(run("check", "--all", "--require-workflow").status, 1);
   writeFileSync(path, fresh);
   assert.equal(run("check", "--all", "--require-workflow").status, 0);
+  writeFileSync(path, fresh.replace("ref: " + ref(fresh), "ref: " + ref(legacy)));
+  const stale = run("check", "--all", "--require-workflow");
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /reporter pin/i);
+});
+
+test("upgrading an existing workflow never adds a push trigger to the preview", (t) => {
+  const { cwd, spec, run } = stagedProject(t);
+  const path = join(cwd, ".github", "workflows", "aptllm-report.yml");
+  mkdirSync(join(cwd, ".github", "workflows"), { recursive: true });
+  const legacy = workflowContent(["default"], [{evaluate: spec.evaluate}], true);
+  const push = workflowContent(["default"], [{evaluate: spec.evaluate}]);
+  for (const before of [
+    legacy, legacy.replaceAll("\n", "\r\n"),
+    push.replace("  push:", "  push:\n    branches: [main]"),
+    "name: Custom\non: [workflow_dispatch]\n",
+  ]) {
+    writeFileSync(path, before);
+    const preview = run("setup", "--all", "--dry-run");
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /Manual dispatch only/);
+    assert.doesNotMatch(preview.stdout, /^  push:/m);
+    assert.equal(run("setup", "--all").status, 1);
+    assert.equal(readFileSync(path, "utf8"), before);
+  }
+  writeFileSync(path, push);
+  const updated = run("setup", "--all", "--dry-run");
+  assert.match(updated.stdout, /^  push:/m);
+  assert.equal(readFileSync(path, "utf8"), push);
+});
+
+test("hosted Actions recheck the selection before running a stale step", (t) => {
+  const { cwd, env, write, spec, run } = stagedProject(t);
+  mkdirSync(join(cwd, "challenges", "another"), { recursive: true });
+  write("challenges/another/aptllm.json", JSON.stringify(spec));
+  env.INPUT_HOSTED = "true";
+  env.GITHUB_OUTPUT = join(cwd, "output");
+  for (const selection of [undefined, '["another"]', '["removed"]', '{}']) {
+    if (selection) write("aptllm.hosted.json", selection);
+    const result = run("action");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /aptllm.hosted.json/);
+    assert.equal(existsSync(env.GITHUB_OUTPUT), false);
+  }
+  assert.equal(run("baseline").status, 0);
+  write("aptllm.hosted.json", '["default"]');
+  assert.equal(run("action").status, 0);
+  assert.match(readFileSync(env.GITHUB_OUTPUT, "utf8"), /score=7/);
 });
 
 test("a repository can host a reviewed subset and still check its full suite", (t) => {
@@ -615,8 +663,12 @@ test("a repository can host a reviewed subset and still check its full suite", (
   const workflow = join(cwd, ".github/workflows/aptllm-report.yml");
   const before = readFileSync(workflow, "utf8");
   assert.equal(run("check", "--all", "--require-workflow").status, 0);
+  assert.equal(run("check", "--hosted", "--require-workflow", "--validate").status, 0);
   write("aptllm.hosted.json", '["default"]');
   assert.equal(run("setup", "--all").status, 1);
+  const reduced = run("check", "--require-workflow", "--hosted");
+  assert.equal(reduced.status, 1);
+  assert.match(reduced.stderr, /retired local-8/);
   assert.equal(run("check", "--all", "--require-workflow").status, 1);
   assert.equal(readFileSync(workflow, "utf8"), before);
   for (const bad of [
