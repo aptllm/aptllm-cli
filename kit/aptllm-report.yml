@@ -25,7 +25,7 @@ jobs:
       - name: Measure default
         id: m0
         if: ${{ !cancelled() }}
-        uses: aptllm/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a
+        uses: aptllm/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758
         with:
           challenge: "default"
   report:
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: aptllm/aptllm-cli
-          ref: d22c3b135b781fa012aa9900015612f72199c11a
+          ref: cc618ebb5e8263656eace9076e7e0b882a9be758
           persist-credentials: false
           sparse-checkout: kit/aptllm-report.ts
           sparse-checkout-cone-mode: false

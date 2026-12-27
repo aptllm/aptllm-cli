@@ -263,7 +263,7 @@ try {
     assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
     const preview = profiled("setup","--all","--dry-run");
     assert.match(preview,/Prepare pinned datasets/);
-    assert.match(preview,/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a/);
+    assert.match(preview,/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758/);
     run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
     run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
       "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
@@ -615,8 +615,8 @@ try {
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality", GITHUB_OUTPUT:resultPath});
     assert.equal(readFileSync(resultPath,"utf8"),reported);
     const preview = cli("setup","--all","--dry-run");
-    assert.match(preview,/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a/);
-    assert.match(preview,/ref: d22c3b135b781fa012aa9900015612f72199c11a/);
+    assert.match(preview,/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758/);
+    assert.match(preview,/ref: cc618ebb5e8263656eace9076e7e0b882a9be758/);
     assert.deepEqual(JSON.parse(readFileSync(manifest)).inputs,{shared,extra:[]});
     declare(["bench.go"]);
     assert.deepEqual(JSON.parse(cli("check")).inputs,["bench.go",...flat.inputs]);
@@ -652,8 +652,8 @@ try {
     assert.equal(paired.pairs[0].working.score,70);
     assert.equal(paired.pairs[0].delta,20);
     const nativeWorkflow = cli("setup","--all","--dry-run");
-    assert.match(nativeWorkflow,/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a/);
-    assert.match(nativeWorkflow,/ref: d22c3b135b781fa012aa9900015612f72199c11a/);
+    assert.match(nativeWorkflow,/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758/);
+    assert.match(nativeWorkflow,/ref: cc618ebb5e8263656eace9076e7e0b882a9be758/);
     const nativeOutput = file("native-output");
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality",GITHUB_OUTPUT:nativeOutput});
     assert.equal(readFileSync(nativeOutput,"utf8"),

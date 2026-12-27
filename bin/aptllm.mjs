@@ -724,7 +724,7 @@ function proposedChallenge(root, name, positionals, values) {
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
 // start running on push until the workflow is reviewed again.
-function workflowCoverage(content, names, required = false, specs = []) {
+function workflowCoverage(content, names, required = false, specs = [], hosted = false) {
   if (content?.startsWith("name: Report benchmark to AptLLM")) {
     const advice = "Legacy workflow. Preview aptllm setup --all --dry-run and review both jobs before replacing it.";
     if (required) throw Error(advice);
@@ -736,10 +736,10 @@ function workflowCoverage(content, names, required = false, specs = []) {
     return;
   }
   const issues = [];
-  if (specs.some(needsValidationAction)) {
+  if (hosted || specs.some(needsValidationAction)) {
     const refs = [...content.matchAll(/^\s*-?\s*uses:\s*aptllm\/aptllm-cli@([^\s]+)/gm)];
     if (refs.length !== names.length || refs.some(m => m[1] !== validationPin))
-      issues.push("review the Action pin for test, receipt and seed support");
+      issues.push("review the Action pin and measurement steps");
     const reporter = content.split(/^  report:\s*$/m)[1]?.split(/^  \S/m)[0] ?? "";
     const checkouts = [...reporter.matchAll(/^          repository: aptllm\/aptllm-cli\r?\n          ref: (\S+)/gm)];
     if (checkouts.length !== 1 || checkouts[0][1] !== validationPin)
@@ -754,6 +754,8 @@ function workflowCoverage(content, names, required = false, specs = []) {
       if (/^  \S/.test(lines[i])) break;
       const prefix = "          " + key + ":";
       if (!lines[i].startsWith(prefix)) continue;
+      if (hosted && job === "evaluate" && lines[i+1] !== '          hosted: "true"')
+        issues.push("require hosted selection on each evaluation");
       const match = /^\s*(["']?)([\w.-]+)\1\s*(?:#.*)?$/.exec(lines[i].slice(prefix.length));
       if (match) found.push(match[2]);
       else issues.push(job + " has a nonliteral " + key);
@@ -783,7 +785,8 @@ function hostedSelection(root, available) {
 }
 function repositorySetup(root, dryRun) {
   const available = challengeNames(root);
-  const names = hostedSelection(root, available) ?? available;
+  const selection = hostedSelection(root, available);
+  const names = selection ?? available;
   if (!names.length) throw Error("No challenges found. Create a manifest first.");
   if (names.length > 32) throw Error("Hosted repositories support up to 32 challenges. Select a subset in aptllm.hosted.json.");
   const specs = names.map(name => {
@@ -795,11 +798,11 @@ function repositorySetup(root, dryRun) {
   // Only carry forward the generator's unrestricted push trigger. A pin,
   // challenge or runtime change must not widen a manual or custom schedule.
   const normalized = before?.replaceAll("\r\n", "\n");
-  const push = workflowContent(names, specs);
+  const push = workflowContent(names, specs, false, !!selection);
   const pushHeader = "name: AptLLM repository measurements\non:\n  push:\n  workflow_dispatch:\npermissions: {}\n";
   const manual = normalized !== undefined && !normalized.startsWith(pushHeader);
-  const content = manual ? workflowContent(names, specs, true) : push;
-  workflowCoverage(before, names, false, specs);
+  const content = manual ? workflowContent(names, specs, true, !!selection) : push;
+  workflowCoverage(before, names, false, specs, !!selection);
   if (!dryRun && normalized !== undefined && normalized !== content)
     throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
   if (!dryRun && before === undefined) {
@@ -892,9 +895,9 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     const hosted = hostedSelection(root,[...new Set([...challengeNames(root),name])]);
     if (hosted && !hosted.includes(name))
       throw Error("Challenge outside aptllm.hosted.json. Use --manifest-only or review the hosted selection.");
-    const content = workflowContent([name], [config], true);
+    const content = workflowContent([name], [config], true, !!hosted);
     if (previous !== undefined && previous !== content &&
-        previous !== workflowContent([name], [config]))
+        previous !== workflowContent([name], [config], false, !!hosted))
       throw Error("Preserving " + workflow + ". Use --manifest-only, then review setup --all --dry-run.");
     if (!previous) create(workflow, content);
   }
@@ -1926,7 +1929,7 @@ async function main() {
       reporting ??= selection;
       try {
         workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), reporting ?? names, strictWorkflow,
-          plans.filter(p => !reporting || reporting.includes(p.name)).map(p => p.spec));
+          plans.filter(p => !reporting || reporting.includes(p.name)).map(p => p.spec), !!selection);
       } catch (error) {
         if (strictWorkflow) throw error;
         console.error("Skipped workflow check:", error.message);

@@ -8,19 +8,23 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.9.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.10.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.9.0
-curl -fsSLO "$release/aptllm-cli-0.9.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.10.0
+curl -fsSLO "$release/aptllm-cli-0.10.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.9.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.10.0.tgz
 aptllm --version
 ```
+
+## Start with a test
+
+Before chasing a score, write a failing test for the production path. [Declare a validation command](#validation-before-measurement), confirm that it catches a wrong result and a shortcut, then compare the smallest fix. Use a regression guard when preserving behavior is the goal.
 
 ## Use an existing project layout
 
@@ -138,9 +142,9 @@ In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regression
 
 ## Selecting checks and reviewing workflow changes
 
-In this review build, repositories with more than 32 challenges can keep the full local suite and choose up to 32 for hosted import. Commit a root `aptllm.hosted.json` containing an ordered JSON array of unique existing names, for example `["default","quality"]`. Use `default` only for a root manifest. Omit the file for the original import behavior. An invalid selection blocks import. This option requires a compatible platform release.
+Starting with CLI 0.10.0, repositories can keep the full local suite and choose up to 32 for hosted import. Commit a root `aptllm.hosted.json` containing an ordered JSON array of unique existing names, for example `["default","quality"]`. Use `default` only for a root manifest. Omit the file for the original import behavior. An invalid selection blocks import. **Confirm hosted support before connecting or pushing this file to a connected repository.** Older servers ignore the selection and may import every challenge or reject the entire suite. Local use requires no account.
 
-Use `aptllm check --hosted --validate` to require passing gates on the selection and `aptllm baseline --hosted` for trusted measurements. `check --all` still inspects all local manifests. `setup --all --dry-run` previews a workflow for the selected names. Reconcile existing workflows by hand and run `check --all --require-workflow`. Review every change to this file. Removing a name can remove its hosted listing after sync. Selection never grants public sharing or changes an installed workflow.
+Use `aptllm check --hosted --validate` to require passing gates on the selection and `aptllm baseline --hosted` for trusted measurements. `check --all` still inspects all local manifests. `setup --all --dry-run` previews a workflow for the selected names. Reconcile existing workflows by hand and run `aptllm check --hosted --require-workflow` to check the selected manifests and both jobs. Generated steps with `hosted: "true"` recheck membership before execution. A stale step fails if its name or the whole selection is removed. Ordinary local baselines are independent of this list. Review every change to this file. Removing a name can remove its hosted listing after sync. Selection never grants public sharing or changes an installed workflow.
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
 
@@ -162,7 +166,7 @@ For repeated benchmarks with per-metric limits, every seed and the aggregate mus
 
 ## Reviewing an older workflow
 
-If your workflow runs a reporter from your project checkout, use `aptllm setup --all --dry-run` to preview a replacement. Review the selected challenges and triggers before applying changes. Keep the same reporting scope. Only the separate, pinned reporter needs `id-token: write`. Keep any dependency installation and project code in the evaluation job. Check both jobs with `aptllm check --all --require-workflow`. This validates generated challenge coverage only. Review permissions and job steps directly.
+If your workflow runs a reporter from your project checkout, use `aptllm setup --all --dry-run` to preview a replacement. Review the selected challenges and triggers before applying changes. Keep the same reporting scope. Only the separate, pinned reporter needs `id-token: write`. Keep any dependency installation and project code in the evaluation job. Check both jobs with `aptllm check --all --require-workflow`. This checks generated challenge coverage and the paired Action and reporter revisions for manifests with new runtime requirements. A preview keeps the standard push schedule only on new multi-challenge workflows or an existing generated push schedule. A manual or customized schedule gets a manual preview. Review any custom conditions separately. Review permissions and job steps directly.
 
 ## Optional GitHub reporting
 
@@ -214,7 +218,7 @@ Both sides use one snapshot of the **current** manifest and declared inputs. The
 
 Use `--progress` for pair numbers, sides and elapsed times on stderr while redirecting the JSON result to a file. Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
 
-Scan and check do not run the evaluator. Try, baseline, compare and the Action execute repository code in a temporary directory with the declared files. This is **not a sandbox**. Only run trusted revisions on runners without secrets or sensitive access. Hosted reporting is optional. Connect your repository in the [open beta](https://app.aptllm.com/) to get started.
+Scan and ordinary check are static. The --validate and --reject flags execute the declared test command. Try, baseline, compare and the Action execute repository code in a temporary directory with the declared files. This is **not a sandbox**. Only run trusted revisions on runners without secrets or sensitive access. Hosted reporting is optional. Connect your repository in the [open beta](https://app.aptllm.com/) to get started.
 
 ## Measure in an existing workflow
 
@@ -233,7 +237,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a
+      - uses: aptllm/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758
         id: trial
         with:
           challenge: default
@@ -344,7 +348,7 @@ bun --no-env-file check.mjs
 ```
 ## Validation before measurement
 
-These features are in the review branch. The 0.9.0 download predates them. Review the CLI and Action revision before adopting these fields. Older clients may ignore them. Check for `validate` in `aptllm schema` and require `check --validate` in your own CI.
+Validation and regression guards require CLI 0.10.0 or later. Review the CLI and Action revision before adopting these fields. Older clients may ignore them. Check for `validate` in `aptllm schema` and require `check --validate` in your own CI.
 
 Start with a failing test at the production caller. Reproduce the bug, implement the smallest fix and refactor with that test still passing. Exercise a reference implementation, edge cases and a property such as round-trip equality. Check work at N and 2N alongside memory use. Verify the supported environment with a minimal PATH. Run the owning package’s full tests as well.
 

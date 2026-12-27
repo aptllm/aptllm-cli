@@ -1,5 +1,5 @@
-// Preserve existing workflows unless the manifest requires the newer runtime.
-export const validationPin = "410d9290e43dbc1001480751a88b3b19eb4dacc4";
+// Both jobs use the same reviewed Action and reporter revision.
+export const validationPin = "cc618ebb5e8263656eace9076e7e0b882a9be758";
 export function needsValidationAction(spec) {
   return Boolean(
     spec.validate ||
@@ -8,10 +8,8 @@ export function needsValidationAction(spec) {
     spec.status === "guard",
   );
 }
-export function workflowContent(names, specs, manual = false) {
-  const pin = specs.some(needsValidationAction)
-    ? validationPin
-    : "d22c3b135b781fa012aa9900015612f72199c11a";
+export function workflowContent(names, specs, manual = false, hosted = false) {
+  const pin = validationPin;
   const lines = [
     "name: AptLLM repository measurements",
     "on:",
@@ -55,6 +53,7 @@ export function workflowContent(names, specs, manual = false) {
       "        uses: aptllm/aptllm-cli@" + pin,
       "        with:",
       "          challenge: " + JSON.stringify(name),
+      ...(hosted ? ['          hosted: "true"'] : []),
     ]),
     "  report:",
     "    needs: evaluate",

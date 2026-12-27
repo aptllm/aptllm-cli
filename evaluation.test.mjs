@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runEvaluator } from "./bin/supervise.mjs";
 import { summarize } from "./bin/measurements.mjs";
-import { workflowContent } from "./bin/workflow.mjs";
+import { workflowContent, validationPin } from "./bin/workflow.mjs";
 
 test("manual template is the pinned generator output", () => {
   assert.equal(
@@ -573,7 +573,7 @@ test("generated workflows require a validation-aware Action when tests are decla
     ["default"],
     [{ evaluate: spec.evaluate }],
     true,
-  );
+  ).replaceAll(validationPin, "d22c3b135b781fa012aa9900015612f72199c11a");
   const fresh = workflowContent(
     ["default"],
     [{ ...spec, validate: ["bun", "test.mjs"] }],
@@ -599,7 +599,8 @@ test("upgrading an existing workflow never adds a push trigger to the preview", 
   const { cwd, spec, run } = stagedProject(t);
   const path = join(cwd, ".github", "workflows", "aptllm-report.yml");
   mkdirSync(join(cwd, ".github", "workflows"), { recursive: true });
-  const legacy = workflowContent(["default"], [{evaluate: spec.evaluate}], true);
+  const legacy = workflowContent(["default"], [{evaluate: spec.evaluate}], true)
+    .replaceAll(validationPin, "d22c3b135b781fa012aa9900015612f72199c11a");
   const push = workflowContent(["default"], [{evaluate: spec.evaluate}]);
   for (const before of [
     legacy, legacy.replaceAll("\n", "\r\n"),
@@ -664,6 +665,10 @@ test("a repository can host a reviewed subset and still check its full suite", (
   const before = readFileSync(workflow, "utf8");
   assert.equal(run("check", "--all", "--require-workflow").status, 0);
   assert.equal(run("check", "--hosted", "--require-workflow", "--validate").status, 0);
+  assert.equal(before.match(/hosted: "true"/g).length, 2);
+  writeFileSync(workflow, before.replace('hosted: "true"', 'hosted: "false"'));
+  assert.equal(run("check", "--hosted", "--require-workflow").status, 1);
+  writeFileSync(workflow, before);
   write("aptllm.hosted.json", '["default"]');
   assert.equal(run("setup", "--all").status, 1);
   const reduced = run("check", "--require-workflow", "--hosted");
