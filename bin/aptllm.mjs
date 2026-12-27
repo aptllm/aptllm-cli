@@ -1476,6 +1476,7 @@ function trial(root, name, args) {
     args,
     allowPositionals: true,
     options: {
+      challenge: { type: "string" },
       title: { type: "string" },
       metric: { type: "string" },
       command: { type: "string" },
@@ -1483,13 +1484,20 @@ function trial(root, name, args) {
       help: { type: "boolean" },
     },
   });
+  if (values.challenge !== undefined)
+    throw Error("Place --challenge before try. Use aptllm --challenge NAME try SOLUTION EVALUATOR min|max.");
   if (values.help)
     return (
       trialUsage +
       `
 Run trusted code in a temporary directory. Include all fixed files. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
     );
-  if (!["min", "max"].includes(positionals[values.command === undefined ? 2 : 1])) throw Error(trialUsage);
+  const direction = positionals[values.command === undefined ? 2 : 1];
+  if (!["min", "max"].includes(direction)) {
+    if (values.command !== undefined && ["min", "max"].includes(positionals[2]))
+      throw Error("Choose either a positional evaluator or --command. With --command, put min or max immediately after SOLUTION.");
+    throw Error("Expected a scoring direction. Use min for lower scores or max for higher scores.\n" + trialUsage);
+  }
   const raw =
     JSON.stringify(proposedChallenge(root, name, positionals, values), null, 2) +
     `
@@ -1690,6 +1698,22 @@ function main() {
     return JSON.parse(
       readFileSync5(new URL("../package.json", import.meta.url), "utf8"),
     ).version;
+  if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
+    if (command === "list") return "aptllm list\nList installed challenges without running evaluators. No flags are required.";
+    if (command === "check" || command === "baseline") {
+      const usage = [
+        "aptllm [--challenge NAME] " + command,
+        "aptllm " + command + " --only NAME,NAME",
+        "aptllm " + command + " --group NAME",
+      ];
+      if (command === "check") usage.push(
+        "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
+        "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
+      );
+      else usage.push("aptllm baseline --all", "Run trusted evaluators locally. Review their commands and data requirements first.");
+      return usage.join("\n");
+    }
+  }
   if (command === "schema" && !args.length && !selected) {
     const schema = z7.toJSONSchema(configSchema, { io: "input" });
     schema.title = "AptLLM challenge";

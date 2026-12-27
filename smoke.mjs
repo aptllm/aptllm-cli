@@ -95,6 +95,14 @@ try {
   const project = file("model lab");
   mkdirSync(join(project,"packages","routing","fixtures"),{recursive:true});
   const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
+  for (const flag of ["--help", "-h"]) {
+    assert.match(local("check",flag),/check --all .*--report-only .*--require-workflow/);
+    assert.match(local("baseline",flag),/baseline --only .*\naptllm baseline --group .*\naptllm baseline --all/);
+    assert.match(local("list",flag),/^aptllm list\n/);
+  }
+  assert.throws(()=>local("try","--challenge","x","solve.py","eval.py","min"),/--challenge before try/);
+  assert.throws(()=>local("try","solve.py","eval.py"),/Expected a scoring direction/);
+  assert.throws(()=>local("try","solve.py","eval.py","min","--command","[]"),/either a positional evaluator or --command/);
   const schema = JSON.parse(local("schema"));
   assert(schema.required.includes("evaluate"));
   assert.equal(schema.properties.inputs.anyOf[0].maxItems,64);
