@@ -26,7 +26,56 @@ var languages = new Map([
 function language(path) {
   return languages.get(path.match(/\.(\w+)$/)?.[1] ?? "");
 }
-function evaluation(path) {
+// Read only simple, literal Cargo declarations. Never run cargo metadata during discovery.
+function cargoHints(root) {
+  const empty = { members: [], exclude: [] };
+  const stat = lstatSync(join(root,"Cargo.toml"),{throwIfNoEntry:false});
+  if (!stat?.isFile() || stat.size > 262144) return empty;
+  const text = readFileSync(join(root,"Cargo.toml"),"utf8");
+  const sections = text.split(/^(?=\[)/m);
+  const workspace = sections.find(part => /^\[workspace\]/.test(part)) ?? "";
+  function paths(key) {
+    const value = workspace.match(new RegExp("^\\s*"+key+"\\s*=\\s*\\[([^\\]]*)\\]","m"))?.[1] ?? "";
+    return [...value.replace(/#.*/g,"").matchAll(/["']([-\w./*]+)["']/g)]
+      .map(m => m[1].replace(/^\.\//,"").replace(/\/$/,"")).filter(p => p && p !== ".");
+  }
+  const pkg = sections.find(part => /^\[package\]/.test(part));
+  const inherited = !pkg || /^\s*edition\.workspace\s*=\s*true\s*$/m.test(pkg);
+  const source = inherited ? sections.find(part => /^\[workspace\.package\]/.test(part)) : pkg;
+  const edition = source?.match(/^\s*edition\s*=\s*["'](2015|2018|2021|2024)["']\s*(?:#.*)?$/m)?.[1];
+  return { edition, members: paths("members"), exclude: paths("exclude") };
+}
+function stagingHints(root, spec) {
+  const command = spec.evaluate.command ?? spec.evaluate;
+  const staged = new Set([...editableFiles(spec), ...spec.inputs]);
+  if (command[0] === "cargo" && !spec.evaluate.cwd) {
+    if (!staged.has("Cargo.toml")) console.error("Check inputs for the Cargo manifest and lockfile.");
+    else {
+      const {members,exclude} = cargoHints(root);
+      const missing = members.filter(p => !p.includes("*") && !exclude.includes(p) && !staged.has(p+"/Cargo.toml"));
+      if (missing.length) console.error("Missing Cargo workspace member manifests in inputs: " + missing.slice(0,8).join(", "));
+      if (members.some(p=>p.includes("*"))) console.error("Check Cargo workspace member globs against the staged inputs.");
+      let paths;
+      try { paths = checkoutPaths(root); }
+      catch { console.error("Could not inspect Cargo source coverage. Review inputs manually."); }
+      if (paths) {
+        const missingSources = [...paths].filter(path => {
+          const match = path.match(/^((?:.*\/)?)(?:src|examples|benches)\/.*\.rs$/);
+          return match && !staged.has(path) && staged.has(match[1] + "Cargo.toml");
+        });
+        if (missingSources.length) console.error("Review Rust files omitted from inputs: " + missingSources.slice(0,5).map(p=>JSON.stringify(p)).join(", "));
+      }
+    }
+  }
+  if (spec.evaluate.cwd) return;
+  for (const arg of command) {
+    const path = arg.replace(/^\.\//,"");
+    if (staged.has(path) || !/^[\w./ -]+\.(?:py|[cm]?[jt]s|sh|rb|rs|go|swift)$/i.test(path)) continue;
+    try { checkPath(root,path); } catch { continue; }
+    console.error("Local command file " + path + " is absent from inputs. Include it explicitly when staging.");
+  }
+}
+function evaluation(path, root) {
   const file = "./" + path;
   const run = (...evaluate) => ({ evaluate, timeoutMs: 30000 });
   const compile = (compiler) => ({
@@ -59,7 +108,7 @@ function evaluation(path) {
     case "Go":
       return { evaluate: ["go", "run", file], timeoutMs: 120000 };
     case "Rust":
-      return compile("rustc --crate-name aptllm_measure --edition=2021 -O");
+      return compile("rustc --crate-name aptllm_measure --edition=" + (cargoHints(root).edition ?? "2021") + " -O");
     case "C":
       return compile("cc -std=c17 -O2");
     case "C++":
@@ -721,7 +770,7 @@ function trackedInputs(root, selectors, solution) {
   return [...files].sort();
 }
 function proposedChallenge(root, name, positionals, values) {
-  const [solution, ...rest] = positionals;
+  const [solution, ...rest] = positionals.map(path => path.replace(/^\.\//,""));
   const evaluator = values.command === undefined ? rest.shift() : undefined;
   const [direction = "max", ...extra] = rest;
   let command;
@@ -736,10 +785,10 @@ function proposedChallenge(root, name, positionals, values) {
   const inputs = [...explicit, ...expanded.filter(path => !explicit.includes(path))];
   if (inputs.length > 64) throw Error("Selected " + inputs.length + " fixed inputs. Narrow the selection to 64 or fewer.");
   return {
-    title: values.title ?? (name === "default" ? "Improve " + solution : name.replaceAll("-", " ")),
+    title: values.title ?? (name === "default" ? "Improve " + solution : name[0].toUpperCase() + name.slice(1).replaceAll("-", " ")),
     metric: values.metric ?? "Score",
     direction, solution, inputs,
-    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator)),
+    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator, root)),
   };
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
@@ -936,6 +985,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
+  stagingHints(root, config);
   if (!manifestOnly && config.sharedList) throw Error("Use setup --all for shared inputs or --manifest-only to skip workflow generation");
   if (!manifestOnly && !Array.isArray(config.evaluate)) throw Error("Execution profiles require --manifest-only");
   if (!manifestOnly) {
@@ -1221,9 +1271,9 @@ function inventory(root, includeIgnored) {
       }
       if (
         !entry.isFile() ||
-        !/\.(js|ts|jsx|tsx|mts|mjs|cjs|sh|cc|cxx|json|md|mdx|txt|css|html|svg|csv|py|rs|go|swift|java|cpp|c|h|rb|kt|vue|svelte)$/i.test(
+        (name !== "Cargo.toml" && !/\.(js|ts|jsx|tsx|mts|mjs|cjs|sh|cc|cxx|json|md|mdx|txt|css|html|svg|csv|py|rs|go|swift|java|cpp|c|h|rb|kt|vue|svelte)$/i.test(
           name,
-        ) ||
+        )) ||
         /^(package(-lock)?|tsconfig|aptllm|composer)\.json$|\.min\.|\.d\.ts$/.test(
           name,
         )
@@ -1502,6 +1552,7 @@ Run trusted code in a temporary directory. Include all fixed files. Print only J
     `
 `;
   const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+  stagingHints(root, config);
   return { ...staged(name, raw, config, pin, candidate, fixtures, "trial"), provisional: true };
 }
 function staged(name, raw, config, pin, candidate, fixtures, mode) {
@@ -1761,6 +1812,11 @@ function main() {
     const { sizes, limited } = inventory(dir, includeIgnored);
     const proposed = opportunities(dir, sizes);
     const found = benchmarks(dir, sizes);
+    if (sizes.has("Cargo.toml")) {
+      const {exclude} = cargoHints(dir);
+      for (const item of found.items)
+        if (exclude.some(path => item.path.startsWith(path + "/"))) item.excludedFromCargoWorkspace = true;
+    }
     const names = challengeNames(dir);
     const project = projectGuide(dir, names);
     let starter;
@@ -1964,6 +2020,7 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
     info.datasets = spec.evaluate.datasets ?? [];
   }
   if (mode === "check") {
+    stagingHints(root, spec);
     if (spec.sharedList) Object.assign(info,{sharedList:spec.sharedList, inputs:spec.inputs});
     verifyDatasets(spec.evaluate);
     if (spec.solution.endsWith(".rs")) {
@@ -2005,7 +2062,8 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
     throw Error(
       mode === "cases" ? "Case evaluation failed. Review the evaluator locally." : action
         ? "Evaluator failed. Run aptllm baseline locally to diagnose."
-        : child.stderr.slice(-1500),
+        : child.stderr.slice(-1500).trimEnd() + (/ENOENT|ModuleNotFoundError|No such file or directory|Errno 2/.test(child.stderr)
+          ? "\nCheck inputs for missing evaluator files and local dependencies. Only declared files are staged." : ""),
     );
   let data;
   try { data = JSON.parse(child.stdout); }

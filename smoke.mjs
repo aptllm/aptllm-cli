@@ -106,6 +106,29 @@ try {
     assert.equal(result.opportunities.length,5);
     assert(result.opportunities.every(item=>item.path.startsWith("src/core/")));
   }
+  {
+    const dir = file("cargo-preview");
+    mkdirSync(join(dir,"tools/benches"),{recursive:true});
+    const put = (path,text) => writeFileSync(join(dir,path),text);
+    put("Cargo.toml",'[package]\nname="measure"\nedition="2024"\n[workspace]\nmembers = [\n"a", "b", "c"\n]\nexclude = ["tools"]');
+    put("solution.rs","pub fn solve() {}");
+    put("tools/benches/measure.rs","fn main() {}");
+    const invoke = (...args) => spawnSync(file("node_modules/.bin/aptllm"),args,{cwd:dir,encoding:"utf8"});
+    const preview = invoke("setup","./solution.rs","./tools/benches/measure.rs","min","--manifest-only","--dry-run");
+    assert.equal(preview.status,0,preview.stderr);
+    assert.match(preview.stdout,/--edition=2024/);
+    assert.equal(JSON.parse(invoke("scan",".").stdout).benchmarks[0].excludedFromCargoWorkspace,true);
+    const partial = invoke("setup","solution.rs","min","Cargo.toml","--command",'["cargo","bench"]',"--manifest-only","--dry-run");
+    assert.equal(partial.status,0,partial.stderr);
+    assert.match(partial.stderr,/workspace member manifests in inputs: a, b, c/);
+    put("score.mjs",'console.log(JSON.stringify({score:1}));');
+    const args = ["solution.rs","min","--command",'["node","score.mjs"]'];
+    assert.match(invoke("setup",...args,"--manifest-only","--dry-run").stderr,/score.mjs is absent from inputs/);
+    put("score.mjs",'import {readFileSync} from "node:fs"; readFileSync("missing.txt");');
+    const failure = invoke("try","solution.rs","score.mjs","min");
+    assert.notEqual(failure.status,0);
+    assert.match(failure.stderr,/Check inputs/);
+  }
   const project = file("model lab");
   mkdirSync(join(project,"packages","routing","fixtures"),{recursive:true});
   const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);

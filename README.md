@@ -101,6 +101,14 @@ aptllm compare --base HEAD --repeat 2
 - The CLI never fetches or uploads cached data. The evaluator is trusted local code with your user's privileges, including filesystem and network access. Use an isolated runner for untrusted changes.
 - Use CLI 0.5.0 or later and confirm your host supports execution profiles before merging one into a connected branch. Generate reporting with `aptllm setup --all`. Prepare the runtime and set `APTLLM_DATA_DIR` in the evaluation job when using datasets. Keep all data preparation out of the reporting job. The single-file volunteer runner does not accept profiles.
 
+## Review staged dependencies
+
+`try` and `setup` remove a leading `./` from positional file paths. Both generate the same title from the challenge name or use “Improve” and the solution path for the default challenge. Set `--title` to override it. A positional Python evaluator becomes `python3 ./FILE`. With `--command`, each argument is literal. Different paths or interpreter flags can change the fingerprint. List script files and local imports in the fixed inputs.
+
+For standalone Rust evaluators the generated compiler command uses a literal edition in the root Cargo package or inherited workspace package. It falls back to 2021. Check the preview if a nested crate uses another edition. Cargo hints inspect simple literal member and exclusion lists. Review globs and custom targets manually. `excludedFromCargoWorkspace` marks benchmarks under explicitly excluded directories. Scanning never runs Cargo. Use `--include DIR` with `setup --dry-run` to review tracked files before staging. Keep the 64-input limit in mind.
+
+Use fresh build directories for paired measurements. Keep any warm development build separate for each checkout. Rebuild both revisions in clean directories before reporting a gain and run the owning project's tests. A cached report cannot establish that the current code passes.
+
 ## Keep a challenge local
 
 Run `aptllm --challenges-dir .strategy --challenge local-bench check` to read `.strategy/local-bench/aptllm.json`. Use the same flags with `baseline` or `compare --base HEAD --dry-run`. Paths inside the manifest remain relative to the repository root. Keep the directory ignored in Git. This option does not change Git settings, install workflows or enable hosted discovery. A local manifest missing from the base will appear in `changedInputs`.
