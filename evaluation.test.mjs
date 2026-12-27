@@ -17,7 +17,7 @@ import { workflowContent } from "./bin/workflow.mjs";
 
 test("manual template is the pinned generator output", () => {
   assert.equal(
-    readFileSync(new URL("./kit/aptllm-report.yml", import.meta.url), "utf8"),
+    readFileSync(new URL("./kit/aptllm-report.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n"),
     workflowContent(["default"], [{ evaluate: ["bun"] }], true),
   );
 });
@@ -161,12 +161,11 @@ test(
 
 test(
   "timeout stops the worker as well as its waiting parent",
-  { skip: process.platform === "win32" },
   async (t) => {
     const cwd = mkdtempSync(join(tmpdir(), "aptllm-timeout-"));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const script =
-      "require('node:fs').writeFileSync('started','1');setTimeout(()=>require('node:fs').writeFileSync('late','1'),1000)";
+      "require('node:fs').writeFileSync('started','1');setTimeout(()=>require('node:fs').writeFileSync('late','1'),2500)";
     await assert.rejects(
       runEvaluator(
         process.execPath,
@@ -177,12 +176,16 @@ test(
         ],
         cwd,
         {},
-        700,
+        2000,
       ),
-      /timed out/,
+      (error) => {
+        assert.match(error.message, /timed out/);
+        assert.doesNotMatch(error.message, /could not confirm cleanup/);
+        return true;
+      },
     );
     assert(existsSync(join(cwd, "started")));
-    await new Promise((done) => setTimeout(done, 1100));
+    await new Promise((done) => setTimeout(done, 2650));
     assert(!existsSync(join(cwd, "late")));
   },
 );

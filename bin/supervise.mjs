@@ -1,4 +1,27 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { win32 } from "node:path";
+
+// Only target a still-running evaluator. Do not look up taskkill in a
+// repository, the manifest environment, or a project-controlled search path.
+function stopWindowsTree(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const root = process.env.SystemRoot;
+  if (root && win32.isAbsolute(root)) {
+    const result = spawnSync(
+      win32.join(root, "System32", "taskkill.exe"),
+      ["/PID", String(child.pid), "/T", "/F"],
+      {
+        cwd: root,
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 3000,
+      },
+    );
+    if (result.status === 0) return;
+  }
+  child.kill("SIGKILL");
+  throw Error("Windows could not confirm cleanup of evaluator descendants");
+}
 
 // This bounds a trusted local evaluation. A process group is not a sandbox.
 export function runEvaluator(program, args, cwd, env, timeout) {
@@ -12,18 +35,22 @@ export function runEvaluator(program, args, cwd, env, timeout) {
     });
     const chunks = { stdout: [], stderr: [] };
     let failure;
+    let stopped = false;
     function stop(error) {
       failure ??= error;
+      if (child.pid && !stopped) {
+        stopped = true;
+        try {
+          if (grouped) process.kill(-child.pid, "SIGKILL");
+          else stopWindowsTree(child);
+        } catch (cause) {
+          if (cause.code !== "ESRCH")
+            failure = failure ? Error(failure.message + ". " + cause.message) : cause;
+        }
+      }
       if (error) {
         child.stdout.destroy();
         child.stderr.destroy();
-      }
-      if (!child.pid) return;
-      try {
-        if (grouped) process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
-      } catch (cause) {
-        if (cause.code !== "ESRCH") failure ??= cause;
       }
     }
     const interrupt = () => stop(Error("Evaluation interrupted"));
