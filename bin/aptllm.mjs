@@ -366,7 +366,7 @@ function checkPath(root, path) {
     !/^[-\w./ ]+$/.test(path) ||
     path
       .split("/")
-      .some((p) => ["", ".", "..", ".aptllm", ".nest", ".git"].includes(p))
+      .some((p) => ["", ".", "..", ".aptllm", ".nest", ".git"].includes(p.toLowerCase()))
   )
     throw Error("Use relative file paths");
   let dir = root;
@@ -1622,13 +1622,13 @@ function caseSummary(a,b,direction) {
   if (missing || extra) throw Error("Case keys differ (" + missing + " missing, " + extra + " extra)");
   return { improved, regressed, unchanged };
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--cases] [--progress] [--dry-run]";
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--base-evaluator INPUT=PATH] [--repeat 1..20] [--cases] [--progress] [--dry-run]";
 function compare(root, selected, args, localManifest) {
   const { values } = parseArgs({
     args,
-    options: { cases: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { "base-evaluator": { type: "string", multiple: true }, cases: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
   const repeat = Number(values.repeat ?? 1);
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
@@ -1667,8 +1667,29 @@ function compare(root, selected, args, localManifest) {
       .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
     return blobs.get(path) !== id;
   }).map(([path]) => path);
+  const overrides = values["base-evaluator"];
+  let baseFixtures = fixtures, basePin = pin, adapter;
+  if (overrides) {
+    if (values.cases) throw Error("--cases requires the same evaluator on both sides");
+    const [input, path, ...extra] = overrides[0].split("=");
+    const index = config.inputs.indexOf(input);
+    if (overrides.length !== 1 || index < 0 || !path || extra.length)
+      throw Error("Use --base-evaluator INPUT=PATH once. INPUT must be a declared fixed input.");
+    checkPath(root, path);
+    if (lstatSync(path).size > 1048576) throw Error("Base evaluator exceeds 1 MiB");
+    const bytes = readFileSync(path);
+    if (bytes.length > 1048576 || fixed.reduce((n, [, data]) => n + data.length, 0)
+        - fixtures[index][1].length + bytes.length > 8388608)
+      throw Error("Base evaluator exceeds challenge limits");
+    baseFixtures = fixtures.slice();
+    baseFixtures[index] = [input, bytes];
+    basePin = fingerprint(config, baseFixtures);
+    if (basePin === pin) throw Error("Identical evaluator. Omit --base-evaluator for a standard comparison.");
+    adapter = { input, path, sha256: createHash("sha256").update(bytes).digest("hex") };
+    console.error("Different evaluators. Review both fingerprints and conversion costs. No improvement verdict.");
+  }
   if (changedInputs.length)
-    console.error("Using current benchmark. Changed or missing at base: " + changedInputs.join(", "));
+    console.error("Working benchmark inputs changed or missing at base: " + changedInputs.join(", "));
   const digest = files => {
     const hash = createHash("sha256");
     if (files.length === 1) return hash.update(files[0]).digest("hex");
@@ -1676,7 +1697,9 @@ function compare(root, selected, args, localManifest) {
     return hash.digest("hex");
   };
   const comparison = {
-    challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    challenge: name, changedInputs,
+    ...(adapter ? { evaluatorMode: "paired-independent", baseEvaluator: adapter,
+      baseBenchmark: basePin, workingBenchmark: pin } : { benchmark: pin, evaluator: "working tree" }),
     ...(config.evaluate.result && {selection:config.evaluate.result}),
     ...(declaration && {sharedList: declaration[0], inputs: config.inputs}),
     metric: config.metric, direction: config.direction, base,
@@ -1684,10 +1707,11 @@ function compare(root, selected, args, localManifest) {
   };
   const identical = comparison.baseSha256 === comparison.workingSha256;
   if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
-  if (identical && values.progress)
+  if (identical && values.progress && !adapter)
     console.error("Editable files match the base. Measuring repeatability only.");
-  const run = bytes => values.cases
+  const run = (label, bytes) => values.cases
     ? evaluate(root, name, config, pin, "cases", bytes, fixtures)
+    : label === "base" ? staged(name, raw, config, basePin, bytes, baseFixtures, "compare")
     : staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
@@ -1701,13 +1725,13 @@ function compare(root, selected, args, localManifest) {
       };
       log("start");
       try {
-        const outcome = run(bytes);
+        const outcome = run(label, bytes);
         log(outcome.score === null ? "invalid" : "finish");
         return outcome;
       } catch (error) {
         log("failed");
-        const hint = /error\[E(?:0308|0061|0599)\]/.test(error.message)
-          ? "\nBoth revisions use the working tree evaluator. If a signature changed, check that it can call both versions. Use a separate, labeled benchmark for a compatibility adapter."
+        const hint = !adapter && /error\[E(?:0308|0061|0599)\]/.test(error.message)
+          ? "\nBoth revisions use the working tree evaluator. If a signature changed, check that it can call both versions. For separate measurements, see compare --help for --base-evaluator."
           : "";
         throw Error("Pair " + (i + 1) + " " + label + " failed. " + error.message + hint, { cause: error });
       }
@@ -1715,6 +1739,11 @@ function compare(root, selected, args, localManifest) {
     const baseSide = () => side("base", original);
     const workingSide = () => side("working", candidate);
     const [a, b] = i % 2 ? [workingSide(), baseSide()].reverse() : [baseSide(), workingSide()];
+    if (adapter) {
+      if (a.score === null || b.score === null) process.exitCode = 1;
+      pairs.push({ base: a, working: b });
+      continue;
+    }
     const cases = values.cases ? caseSummary(a.caseValues, b.caseValues, config.direction) : undefined;
     delete a.caseValues;
     delete b.caseValues;
@@ -1725,6 +1754,7 @@ function compare(root, selected, args, localManifest) {
     }));
     pairs.push({ base: a, working: b, ...result, criteria, cases });
   }
+  if (adapter) return { ...comparison, pairs };
   if (counts.invalid) process.exitCode = 1;
   const regressedCriteria = [];
   for (const [index, pair] of pairs.entries()) {
@@ -1960,7 +1990,16 @@ function main() {
   }
   if (args.length) throw Error(help);
   if (command === "guide") {
-    const project = projectGuide(root, challengeNames(root));
+    const names = challengeNames(root);
+    const project = projectGuide(root, names);
+    if (!selected && !project.starter && names.length > 1 && !names.includes("default"))
+      return [
+        "## Choose a project benchmark",
+        "",
+        "Review the project instructions. These commands print local guidance without running the evaluator.",
+        "",
+        ...names.map(name => "    aptllm --challenge " + name + " guide"),
+      ].join("\n");
     const name = choose(root, selected ?? project.starter, "aptllm");
     inspect(name);
     if (name !== project.starter && !project.challenges?.[name]) return localGuide(name);
