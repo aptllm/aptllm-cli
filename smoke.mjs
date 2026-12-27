@@ -97,7 +97,7 @@ try {
   const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
   const schema = JSON.parse(local("schema"));
   assert(schema.required.includes("evaluate"));
-  assert.equal(schema.properties.inputs.maxItems,64);
+  assert.equal(schema.properties.inputs.anyOf[0].maxItems,64);
   assert.equal(schema.properties.inputs.uniqueItems,true);
   assert.equal(schema.properties.evaluate.anyOf[0].type,"array");
   const src = "packages/routing/planner.dsl";
@@ -136,6 +136,40 @@ try {
   assert.throws(()=>local("check","--only","cost,missing"));
   assert.throws(()=>local("baseline","--only","cost,cost"));
   assert.deepEqual(JSON.parse(local("baseline","--all")).map(x=>x.score),[9,9]);
+  const guidance = join(project,"aptllm.project.json");
+  const beforeHints = local("check","--all");
+  writeFileSync(join(project,"CONTRIBUTING.md"),"## Install");
+  const hints = {
+    starter:"cost", groups:{quick:["cost"],full:["default","cost"]},
+    challenges:{
+      cost:{guide:"CONTRIBUTING.md#install", prerequisites:"Node 24", dataSetup:"No download", cost:"Seconds"},
+      default:{guide:"CONTRIBUTING.md", dataSetup:"Review dependencies"},
+    },
+  };
+  writeFileSync(guidance,JSON.stringify(hints));
+  const scan = JSON.parse(local("scan","."));
+  assert.equal(scan.starter.name,"cost");
+  assert.deepEqual(scan.starter.editable,[src]);
+  assert.deepEqual(scan.starter.command,JSON.parse(command));
+  assert.match(scan.starter.compare,/--challenge cost compare/);
+  assert.deepEqual(scan.groups,hints.groups);
+  assert.match(local("guide"),/CONTRIBUTING.md#install/);
+  assert.match(local("--challenge","default","guide"),/Review dependencies/);
+  assert.equal(local("check","--all"),beforeHints);
+  assert.deepEqual(JSON.parse(local("check","--group","quick")).map(x=>x.challenge),["cost"]);
+  assert.deepEqual(JSON.parse(local("baseline","--group","full")).map(x=>x.score),[9,9]);
+  assert.throws(()=>local("baseline","--group","unknown"),/Unknown group/);
+  for (const bad of [{starter:"missing"},{groups:{quick:["cost","cost"]}},
+      {challenges:{cost:{guide:"../outside.md"}}},{starter:"cost",command:"node"}]) {
+    writeFileSync(guidance,JSON.stringify(bad));
+    assert.throws(()=>local("check","--group","quick"),/aptllm.project.json/);
+    assert.equal(local("check","--all"),beforeHints);
+    assert.equal(JSON.parse(local("scan")).starter,undefined);
+  }
+  rmSync(guidance);
+  symlinkSync("CONTRIBUTING.md",guidance);
+  assert.throws(()=>local("check","--group","quick"),/aptllm.project.json/);
+  rmSync(guidance);
   assert.throws(()=>local(...named,"--include","../outside"),/repository-relative/);
   assert.throws(()=>local(...named,"--include","missing"),/No tracked files/);
   assert.throws(()=>local("--challenge","cost","baseline","--all"));
@@ -400,6 +434,77 @@ try {
     reported,
     `score=7\nbenchmark=${check.benchmark}\nresult={"score":7}\n`,
   );
+  {
+    const originalManifest = readFileSync(manifest);
+    const originalEvaluator = readFileSync(file("evaluate.mjs"));
+    const program = `
+      import {readFileSync} from "node:fs";
+      const working = Number(readFileSync("solution.txt")) === 7;
+      const cases = working ? {privateB:1, privateA:0} : {privateA:1,privateB:0};
+      console.log(JSON.stringify({score:0.5, cases}));
+    `;
+    writeFileSync(file("evaluate.mjs"), program);
+    const compareCases = ["compare","--base","HEAD","--cases"];
+    const plain = JSON.parse(cli("compare","--base","HEAD"));
+    assert(!("cases" in plain.pairs[0]));
+    const checked = spawnSync(file("node_modules/.bin/aptllm"),
+      [...compareCases,"--repeat","2","--progress"], {cwd,encoding:"utf8"});
+    assert.equal(checked.status,0,checked.stderr);
+    assert(!/privateA|privateB/.test(checked.stdout+checked.stderr));
+    const details = JSON.parse(checked.stdout);
+    assert.equal(details.benchmark,plain.benchmark);
+    assert.equal(details.counts.tied,2);
+    for (const pair of details.pairs)
+      assert.deepEqual(pair.cases,{improved:1,regressed:1,unchanged:0});
+    writeFileSync(file("evaluate.mjs"),program.replace("privateA:0","privateA:1"));
+    const baseSpec = JSON.parse(originalManifest);
+    for (const direction of ["max","min"]) {
+      writeFileSync(manifest,JSON.stringify({...baseSpec,direction,evaluate:{command:baseSpec.evaluate}}));
+      const result = JSON.parse(cli(...compareCases));
+      assert.deepEqual(result.pairs[0].cases,{improved:+(direction==="max"),regressed:+(direction==="min"),unchanged:1});
+    }
+    writeFileSync(manifest,originalManifest);
+    writeFileSync(file("evaluate.mjs"),program.replace("privateB:1","privateX:1"));
+    assert.throws(()=>cli(...compareCases),/1 missing, 1 extra/);
+    for (const invalid of ['{"privateA":1,"private\\u0041":2}','{"privateA":null}',"[]","{}"]) {
+      writeFileSync(file("evaluate.mjs"),"console.log("+JSON.stringify('{"score":1,"cases":'+invalid+'}')+")");
+      assert.throws(()=>cli(...compareCases),err=>/case/i.test(err.stderr)&&!err.stderr.includes("privateA"));
+    }
+    writeFileSync(file("evaluate.mjs"),originalEvaluator);
+  }
+  {
+    const original = readFileSync(manifest);
+    const flat = JSON.parse(original);
+    const shared = "challenges/fixed.json";
+    const writeList = items => writeFileSync(file(shared),JSON.stringify(items));
+    const declare = extra => writeFileSync(manifest,JSON.stringify({...flat, inputs:{shared,extra}}));
+    writeList(flat.inputs);
+    declare([]);
+    const resolved = JSON.parse(cli("check"));
+    assert.equal(resolved.benchmark,check.benchmark);
+    assert.deepEqual(resolved.inputs,flat.inputs);
+    assert.equal(JSON.parse(cli("baseline")).score,7);
+    assert.deepEqual(JSON.parse(cli("compare","--base","HEAD","--dry-run")).inputs,flat.inputs);
+    assert.equal(JSON.parse(cli("compare","--base","HEAD")).benchmark,check.benchmark);
+    const resultPath = file("shared-output");
+    run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality", GITHUB_OUTPUT:resultPath});
+    assert.equal(readFileSync(resultPath,"utf8"),reported);
+    assert.throws(()=>cli("setup","--all","--dry-run"),/compatible Action pin/);
+    declare(["bench.go"]);
+    assert.deepEqual(JSON.parse(cli("check")).inputs,["bench.go",...flat.inputs]);
+    assert.notEqual(JSON.parse(cli("check")).benchmark,check.benchmark);
+    declare([]);
+    for (const invalid of [[shared],{shared},["solution.txt"],["../escape"],[],
+        [...flat.inputs,...flat.inputs],Array(65).fill("evaluate.mjs")]) {
+      writeList(invalid);
+      assert.throws(()=>cli("check"));
+    }
+    rmSync(file(shared));
+    symlinkSync("quality/aptllm.json",file(shared));
+    assert.throws(()=>cli("check"),/Symlinks/);
+    rmSync(file(shared));
+    writeFileSync(manifest,original);
+  }
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
   assert.equal(JSON.parse(cli("compare","--base","HEAD","--dry-run")).dryRun, true);

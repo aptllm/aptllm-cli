@@ -230,3 +230,41 @@ The allocation scanner skips common dedicated test filenames. Use tests as corre
 ### Repeated measurements
 
 Every seed must satisfy the declared limits. A passing mean cannot rescue a failed seed. Seeded benchmarks with limits use a new fingerprint. Rerun both sides with the same CLI and Action revision.
+
+## Help contributors choose a first benchmark
+
+In development builds, an optional root `aptllm.project.json` can recommend a starter, group challenges and point to project instructions. Use existing challenge names and repository-relative Markdown paths.
+
+```json
+{
+  "starter": "quality",
+  "groups": { "quick": ["quality"], "full": ["quality", "coverage"] },
+  "challenges": {
+    "quality": {
+      "guide": "CONTRIBUTING.md#first-run",
+      "prerequisites": "Node.js 24",
+      "dataSetup": "No additional download",
+      "cost": "About ten seconds"
+    },
+    "coverage": { "guide": "CONTRIBUTING.md#prepare-corpus" }
+  }
+}
+```
+
+`aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
+
+Run `aptllm check --group quick` or `aptllm baseline --group full` to select a group. Names must be distinct within each group. The file is limited to 32 KiB and cannot be a symlink. Guidance leaves fingerprints, `--all` validation, workflow coverage and publication settings unchanged.
+
+## Check the cases behind the average
+
+In development builds, run `aptllm compare --base HEAD --cases` when your evaluator also emits a top-level `cases` object keyed by stable case identifiers. Each numeric value must follow the benchmark direction. The CLI reports improved, regressed and unchanged counts separately for each pair. It keeps the original score and verdict even if different cases move in opposite directions.
+
+Both sides must return the same distinct keys. Missing, extra or duplicate keys fail the comparison. Use 1 to 4,096 finite values with nonempty keys up to 256 bytes each. The evaluator output limit is 1 MiB. No extra evaluations run. The comparison summary omits case keys and values. Action results omit the case map. Keep sensitive material out of evaluator logs.
+
+## Share fixed inputs across benchmarks
+
+Development builds accept `"inputs": {"shared":"challenges/common.json","extra":["checks/search.py"]}` in a challenge manifest. Put a nonempty JSON array of repository-relative file paths in the shared file. The optional extra paths belong to this challenge. Use literal file names. Nested declarations, symlinks, duplicates, path collisions and overlaps with editable paths are rejected.
+
+Run `aptllm --challenge NAME check` or `aptllm --challenge NAME compare --base HEAD --dry-run` to review the expanded paths. Expansion sorts by ASCII path. An equivalent sorted flat list has the same fingerprint. Existing flat lists keep their original order. Review fingerprints before migrating unsorted lists. The declaration stays outside the evaluator directory. Shared input content affects every consuming fingerprint. The 64-input limit still applies after expansion.
+
+For connected repositories, wait for compatible platform discovery and an updated Action pin before adopting this format. Existing generated workflows use an older Action. Setup refuses to generate an incompatible workflow. Use flat inputs for older CLI versions, standalone helpers and legacy runners.

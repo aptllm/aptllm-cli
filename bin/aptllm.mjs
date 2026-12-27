@@ -565,6 +565,11 @@ const execution = z7.strictObject({
     sha256: z7.string().regex(/^[a-f0-9]{64}$/),
   })).min(1).max(16).optional(),
 });
+const literalInputs = z7.array(file).max(64);
+const sharedInputs = z7.strictObject({
+  shared: file.refine(path => path.endsWith(".json")),
+  extra: literalInputs.optional(),
+});
 var configSchema = z7.object({
   subjects: subjectsSchema.optional(),
   receiptSchema: receiptSchema.optional(),
@@ -575,7 +580,7 @@ var configSchema = z7.object({
   objective: z7.string().max(2000).optional(),
   metric: text2,
   solution: file,
-  inputs: z7.array(file).max(64),
+  inputs: z7.union([literalInputs, sharedInputs]),
   direction: z7.enum(["max", "min"]),
   evaluate: z7.union([argv, execution]),
   propose: argv.optional(),
@@ -636,6 +641,25 @@ function editableFiles(config) {
 }
 function inspectChallenge(root, raw) {
   const config = configSchema.parse(JSON.parse(raw));
+  let declaration;
+  if (!Array.isArray(config.inputs)) {
+    const {shared, extra = []} = config.inputs;
+    checkPath(root,shared);
+    const path = join(root,shared);
+    if (lstatSync(path).size > 1048576) throw Error("Shared list exceeds 1 MiB");
+    const bytes = readFileSync(path);
+    if (bytes.length > 1048576) throw Error("Shared list exceeds 1 MiB");
+    const common = literalInputs.min(1).parse(JSON.parse(bytes.toString("utf8")));
+    config.inputs = literalInputs.parse([...common,...extra].sort());
+    const destinations = [shared,...editableFiles(config),...config.inputs,
+      ...(config.evaluate.datasets ?? []).map(item => item.path)];
+    const keys = destinations.map(item => item.toLowerCase());
+    if (keys.some((key,i) => keys.some((other,j) =>
+        i !== j && (key === other || key.startsWith(other + "/")))))
+      throw Error("Shared list and staged paths must be distinct");
+    declaration = [shared,bytes];
+    config.sharedList = shared;
+  }
   if (!Array.isArray(config.evaluate)) {
     const profile = config.evaluate;
     if (config.volunteer) throw Error("Volunteer scoring requires an array command");
@@ -660,7 +684,7 @@ function inspectChallenge(root, raw) {
     if (bytes.length > 262144 || bytes.includes(0)) throw Error("Expected a text solution up to 256 KiB");
     return bytes;
   });
-  let total = Buffer.byteLength(raw);
+  let total = Buffer.byteLength(raw) + (declaration?.[1].length ?? 0);
   const fixtures = config.inputs.map((path) => {
     const bytes = readFileSync3(join3(root, path));
     if (bytes.length > 1048576) throw Error("Input exceeds 1 MiB: " + path);
@@ -670,7 +694,7 @@ function inspectChallenge(root, raw) {
   if (total > 8388608 || Buffer.byteLength(raw) > 1048576)
     throw Error("Challenge exceeds GitHub sync limits");
   const pin = fingerprint(config, fixtures);
-  return { config, paths, pin, candidate, fixtures };
+  return { config, paths, pin, candidate, fixtures, declaration };
 }
 // Expand only explicitly selected tracked files. Store literal paths so
 // hosted and offline evaluations hash exactly the same inputs.
@@ -760,6 +784,7 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
+  if (specs.some(spec => spec.sharedList)) throw Error("Shared inputs require a compatible Action pin. Keep the existing workflow and review the pin before reporting.");
   const workflow = ".github/workflows/aptllm-report.yml";
   const pin = "d26fb42edaaa91daf60602acaddd90d11fdd42c1";
   const lines = [
@@ -914,6 +939,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
+  if (!manifestOnly && config.sharedList) throw Error("Shared inputs require --manifest-only and a compatible Action pin");
   if (!manifestOnly && !Array.isArray(config.evaluate)) throw Error("Execution profiles require --manifest-only");
   if (!manifestOnly) {
     const workflow = ".github/workflows/aptllm-report.yml";
@@ -1360,9 +1386,55 @@ aptllm [--challenge NAME] guide         Print a local contributor guide without 
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
-aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
+aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm check|baseline --group NAME    Select a group from aptllm.project.json\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
+// Presentation hints live outside the measurement and workflow contracts.
+function projectGuide(root, names, required = false) {
+  const path = join(root, "aptllm.project.json");
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat && !required) return {};
+  try {
+    if (!stat?.isFile() || stat.size > 32768) throw Error();
+    const label = z7.string().regex(valid);
+    const line = z7.string().trim().min(1).max(240).regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u);
+    const task = label.refine(name => names.includes(name));
+    const data = z7.strictObject({
+      starter: task.optional(),
+      groups: z7.record(label, z7.array(task).min(1).refine(
+        items => new Set(items).size === items.length,
+      )).optional(),
+      challenges: z7.record(task, z7.strictObject({
+        prerequisites: line.optional(),
+        dataSetup: line.optional(),
+        cost: line.optional(),
+        guide: line.regex(/^[\w. /-]+\.md(#[\w-]+)?$/).optional(),
+      })).optional(),
+    }).parse(JSON.parse(readFileSync(path,"utf8")));
+    for (const hint of Object.values(data.challenges ?? {}))
+      if (hint.guide) checkPath(root, hint.guide.split("#")[0]);
+    return data;
+  } catch {
+    const message = "Check aptllm.project.json (regular file up to 32 KiB, existing challenges, unique group members and local Markdown files).";
+    if (required) throw Error(message);
+    console.error(message);
+    return {};
+  }
+}
+function orientation(root, name, project) {
+  const path = join(folder(name), "aptllm.json");
+  checkPath(root, path);
+  const spec = configSchema.parse(JSON.parse(readFileSync(join(root,path),"utf8")));
+  return {
+    name,
+    ...project.challenges?.[name],
+    editable: editableFiles(spec),
+    command: Array.isArray(spec.evaluate) ? spec.evaluate : spec.evaluate.command,
+    cwd: spec.evaluate.cwd ?? ".",
+    compare: "aptllm --challenge " + name + " compare --base HEAD --dry-run",
+    readiness: "Runtime and data availability unchecked",
+  };
+}
 function localGuide(name) {
   const command = "aptllm --challenge " + name;
   return [
@@ -1427,7 +1499,7 @@ Run trusted code in a temporary directory. Include all fixed files. Print only J
   return { ...staged(name, raw, config, pin, candidate, fixtures, "trial"), provisional: true };
 }
 function staged(name, raw, config, pin, candidate, fixtures, mode) {
-  if (!Array.isArray(config.evaluate)) return evaluate(null, name, config, pin, mode, candidate, fixtures);
+  if (config.sharedList || !Array.isArray(config.evaluate)) return evaluate(null, name, config, pin, mode, candidate, fixtures);
   const dir = mkdtempSync(join5(tmpdir(), "aptllm-trial-"));
   try {
     let stage = function (path, data) {
@@ -1448,13 +1520,50 @@ function staged(name, raw, config, pin, candidate, fixtures, mode) {
     rmSync2(dir, { recursive: true, force: true });
   }
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--progress] [--dry-run]";
+// Parse validated JSON tokens as well as the object. JSON.parse alone loses
+// duplicate keys, including two spellings of the same escaped identifier.
+function caseMap(raw, data) {
+  const cases = data?.cases;
+  if (!cases || Array.isArray(cases) || typeof cases !== "object")
+    throw Error("Expected a cases object of numeric results");
+  const entries = Object.entries(cases);
+  if (!entries.length || entries.length > 4096 ||
+      entries.some(([key,value]) => !key.trim() || Buffer.byteLength(key) > 256 || !Number.isFinite(value)))
+    throw Error("Expected 1 to 4096 finite cases with nonempty keys up to 256 bytes");
+  let depth = 0, fields = 0, members = 0, inside = false;
+  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:|"(?:[^"\\]|\\.)*"|[{}\[\]]/g)) {
+    if (token === "{" || token === "[") depth++;
+    else if (token === "}" || token === "]") depth--;
+    else if (token.endsWith(":")) {
+      if (depth === 1) {
+        inside = JSON.parse(token.slice(0,-1)) === "cases";
+        if (inside) fields++;
+      } else if (depth === 2 && inside) members++;
+    }
+  }
+  if (fields !== 1 || members !== entries.length) throw Error("Duplicate case keys");
+  return new Map(entries);
+}
+function caseSummary(a,b,direction) {
+  let improved = 0, regressed = 0, unchanged = 0, missing = 0;
+  for (const [key,value] of a) {
+    if (!b.has(key)) { missing++; continue; }
+    const next = b.get(key);
+    if (next === value) unchanged++;
+    else if (direction === "min" ? next < value : next > value) improved++;
+    else regressed++;
+  }
+  const extra = b.size - (a.size - missing);
+  if (missing || extra) throw Error("Case keys differ (" + missing + " missing, " + extra + " extra)");
+  return { improved, regressed, unchanged };
+}
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--repeat 1..20] [--cases] [--progress] [--dry-run]";
 function compare(root, selected, args) {
   const { values } = parseArgs({
     args,
-    options: { "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { cases: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --dry-run to inspect solution hashes without executing the evaluator.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator.";
   const repeat = Number(values.repeat ?? 1);
   if (!values.base || values.base.startsWith("-") || !Number.isInteger(repeat) || repeat < 1 || repeat > 20)
     throw Error(compareUsage);
@@ -1462,7 +1571,7 @@ function compare(root, selected, args) {
   const manifest = join5(folder(name), "aptllm.json");
   checkPath(root, manifest);
   const raw = readFileSync(manifest, "utf8");
-  const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+  const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw);
   function git(args, failure, maxBuffer = 1048576) {
     const result = spawnSync("git", ["--no-replace-objects", "--literal-pathspecs", ...args], {
       cwd: root, maxBuffer, timeout: 15000,
@@ -1473,7 +1582,7 @@ function compare(root, selected, args) {
   }
   const base = git(["rev-parse", "--verify", "--end-of-options", values.base + "^{commit}"],
     "Cannot resolve local base commit. Run from a Git checkout with the requested revision.").toString().trim();
-  const fixed = [[manifest, Buffer.from(raw)], ...fixtures];
+  const fixed = [[manifest, Buffer.from(raw)], ...(declaration ? [declaration] : []), ...fixtures];
   const tree = git(["ls-tree", "-z", base, "--", ...editableFiles(config), ...fixed.map(([path]) => path)],
     "Cannot inspect base files").toString().split("\0");
   const blobs = new Map();
@@ -1503,6 +1612,7 @@ function compare(root, selected, args) {
   };
   const comparison = {
     challenge: name, benchmark: pin, evaluator: "working tree", changedInputs,
+    ...(declaration && {sharedList: declaration[0], inputs: config.inputs}),
     metric: config.metric, direction: config.direction, base,
     baseSha256: digest(original), workingSha256: digest(candidate),
   };
@@ -1510,7 +1620,9 @@ function compare(root, selected, args) {
   if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
   if (identical && values.progress)
     console.error("Editable files match the base. Measuring repeatability only.");
-  const run = bytes => staged(name, raw, config, pin, bytes, fixtures, "compare");
+  const run = bytes => values.cases
+    ? evaluate(root, name, config, pin, "cases", bytes, fixtures)
+    : staged(name, raw, config, pin, bytes, fixtures, "compare");
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
   function difference(a, b, direction) {
@@ -1541,12 +1653,15 @@ function compare(root, selected, args) {
     const baseSide = () => side("base", original);
     const workingSide = () => side("working", candidate);
     const [a, b] = i % 2 ? [workingSide(), baseSide()].reverse() : [baseSide(), workingSide()];
+    const cases = values.cases ? caseSummary(a.caseValues, b.caseValues, config.direction) : undefined;
+    delete a.caseValues;
+    delete b.caseValues;
     const result = difference(a.score, b.score, config.direction);
     counts[result.verdict]++;
     const criteria = config.criteria?.map(({ name, direction }) => ({
       name, direction, ...difference(a.metrics[name], b.metrics[name], direction),
     }));
-    pairs.push({ base: a, working: b, ...result, criteria });
+    pairs.push({ base: a, working: b, ...result, criteria, cases });
   }
   if (counts.invalid) process.exitCode = 1;
   const regressedCriteria = [];
@@ -1584,7 +1699,7 @@ function main() {
       description: "Primary editable text file. Declare additional paths in evaluate.editable.",
     });
     Object.assign(schema.properties.inputs, {
-      description: "Files staged beside the solution with their original directory structure.",
+      description: "Ordered literal paths or a sorted union of shared and extra paths.",
       uniqueItems: true,
     });
     schema.properties.evaluate.description = "Literal argv or a staged execution profile. Command prints a JSON result.";
@@ -1604,7 +1719,17 @@ function main() {
     const proposed = opportunities(dir, sizes);
     const found = benchmarks(dir, sizes);
     const names = challengeNames(dir);
+    const project = projectGuide(dir, names);
+    let starter;
+    if (project.starter) {
+      try {
+        starter = orientation(dir, project.starter, project);
+      } catch {
+        console.error("Check the starter manifest with aptllm --challenge " + project.starter + " check.");
+      }
+    }
     return {
+      starter, groups: project.groups,
       files: sizes.size,
       ...(!names.length && {
         next: 'Review or write an evaluator that prints only JSON like {"score":7}. Run aptllm try --help to test it before setup.',
@@ -1638,10 +1763,16 @@ function main() {
     reporting = scopes?.[0].split(",");
   }
   const all = checkAll || (args.length === 1 && args[0] === "--all");
-  const subset = args.length === 2 && args[0] === "--only";
+  const grouped = args.length === 2 && args[0] === "--group";
+  const subset = grouped || (args.length === 2 && args[0] === "--only");
   if (["check", "baseline"].includes(command) && !selected && (all || subset)) {
     const available = challengeNames(root);
-    const names = all ? available : args[1].split(",");
+    let names = all ? available : args[1].split(",");
+    if (grouped) {
+      const { groups } = projectGuide(root, available, true);
+      if (!groups || !Object.hasOwn(groups, args[1])) throw Error("Unknown group. Run aptllm scan .");
+      names = groups[args[1]];
+    }
     if (!names.length) throw Error("No challenge manifests found");
     if (new Set(names).size !== names.length || names.some(name => !available.includes(name)))
       throw Error("Select existing challenge names once each. See aptllm list.");
@@ -1664,9 +1795,19 @@ function main() {
   }
   if (args.length) throw Error(help);
   if (command === "guide") {
-    const name = choose(root, selected, "aptllm");
+    const project = projectGuide(root, challengeNames(root));
+    const name = choose(root, selected ?? project.starter, "aptllm");
     inspect(name);
-    return localGuide(name);
+    if (name !== project.starter && !project.challenges?.[name]) return localGuide(name);
+    const details = orientation(root, name, project);
+    return [
+      "## " + name + " · repository guidance",
+      "Review these details before running any command. Runtime and data availability unchecked.",
+      "",
+      ...Object.entries(details).filter(([key]) => !["name","readiness","compare"].includes(key))
+        .map(([key,value]) => "    " + key + " = " + JSON.stringify(value)),
+      "", localGuide(name),
+    ].join("\n");
   }
   if (command === "list") return list(root);
   if (!["check", "baseline", "action"].includes(command)) throw Error(help);
@@ -1729,7 +1870,7 @@ function verifyDatasets(profile, dir) {
 }
 
 function executeProfile(spec, env, candidate, fixtures) {
-  const profile = spec.evaluate;
+  const profile = Array.isArray(spec.evaluate) ? {command: spec.evaluate} : spec.evaluate;
   const dir = mkdtempSync(join(tmpdir(), "aptllm-profile-"));
   try {
     function stage(path, bytes) {
@@ -1764,6 +1905,7 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
     info.datasets = spec.evaluate.datasets ?? [];
   }
   if (mode === "check") {
+    if (spec.sharedList) Object.assign(info,{sharedList:spec.sharedList, inputs:spec.inputs});
     verifyDatasets(spec.evaluate);
     if (spec.solution.endsWith(".rs")) {
       for (const pin of ["rust-toolchain.toml", "rust-toolchain"]) {
@@ -1794,7 +1936,7 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
     "SystemRoot",
   ])
     if (process.env[key]) env[key] = process.env[key];
-  const child = !Array.isArray(spec.evaluate) ? executeProfile(spec, env, candidate, fixtures) : spawnSync(
+  const child = mode === "cases" || spec.sharedList || !Array.isArray(spec.evaluate) ? executeProfile(spec, env, candidate, fixtures) : spawnSync(
     process.execPath,
     [fileURLToPath(new URL("../kit/run.mjs", import.meta.url))],
     { cwd: root, encoding: "utf8", env, timeout: spec.timeoutMs + 5000 },
@@ -1802,14 +1944,24 @@ function evaluate(root, name, spec, benchmark, mode, candidate, fixtures) {
   if (child.error) throw child.error;
   if (child.status !== 0)
     throw Error(
-      action
+      mode === "cases" ? "Case evaluation failed. Review the evaluator locally." : action
         ? "Evaluator failed. Run aptllm baseline locally to diagnose."
         : child.stderr.slice(-1500),
     );
-  const result = submission.shape.result.parse(JSON.parse(child.stdout));
+  let data;
+  try { data = JSON.parse(child.stdout); }
+  catch { throw Error("Expected only JSON on evaluator stdout"); }
+  const caseValues = mode === "cases" ? caseMap(child.stdout, data) : undefined;
+  if (data && typeof data === "object") delete data.cases;
+  if ((caseValues || spec.sharedList) && Array.isArray(spec.evaluate)) {
+    const key = spec.seeds ? "samples" : spec.criteria ? "metrics" : "score";
+    data = { [key]: data[key] };
+  }
+  const result = submission.shape.result.parse(data);
   if (Buffer.byteLength(JSON.stringify(result)) > 65536)
     throw Error("Result exceeds report limit");
   const outcome = measure(spec, result);
+  if (caseValues) return { ...outcome, caseValues };
   if (mode === "compare") return outcome;
   if (outcome.score === null) throw Error(outcome.error);
   if (!action) return { ...info, ...outcome };
