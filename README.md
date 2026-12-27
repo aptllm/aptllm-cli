@@ -338,3 +338,20 @@ cd tools/vendor
 bun install --frozen-lockfile --ignore-scripts
 bun --no-env-file check.mjs
 ```
+## Validation before measurement
+
+These features are in the review branch. The 0.9.0 download predates them. Review the CLI and Action revision before adopting these fields. Older clients may ignore them. Check for `validate` in `aptllm schema` and require `check --validate` in your own CI.
+
+Start with a failing test at the production caller. Reproduce the bug, implement the smallest fix and refactor with that test still passing. Exercise a reference implementation, edge cases and a property such as round-trip equality. Check work at N and 2N alongside memory use. Verify the supported environment with a minimal PATH. Run the owning package’s full tests as well.
+
+Declare `"validate": ["python3", "-I", "-B", "tests/contract.py"]` in the manifest. Include the suite and all its dependencies in `inputs`. You can also pass `--validate '["python3","-I","-B","tests/contract.py"]'` to `try` or `setup` when creating a challenge. Use literal arguments. Each test and measurement gets a fresh temporary directory with the same candidate bytes, fixed inputs, profile settings, datasets and per-command timeout. Trusted programs retain normal host access.
+
+1. Run `aptllm check` for static inspection. A declared test is pending. After reviewing the commands, run `aptllm check --validate`. This requires a gate and a passing result. Add `--all` or `--only NAME,NAME` to require gates across a collection.
+2. Before admitting a challenge, commit deliberately wrong replacements for the primary solution in the test suite. Run `aptllm check --reject tests/wrong.txt --reject tests/shortcut.txt`. Use one semantic error and one metric shortcut. The original must pass. Every replacement must exit 1 and print only `{"rejected":true}` on stdout from the validator. Emit this signal exclusively for expected contract failures. A surviving change, generic crash, missing tool or timeout fails the check. Each replacement runs separately without editing the checkout. Repeat this check in project CI whenever the contract changes.
+3. Run `aptllm compare --base HEAD --repeat 3 --progress`. Every side of every pair must pass validation before scoring. A validation rejection produces a null score, an invalid pair and a nonzero exit. Baseline and Action failures withhold the result. Updating the test command or any fixed input changes the benchmark identity. Review `changedInputs` before claiming an improvement.
+
+Use `"status":"guard"` (or `--status guard` in setup) for a regression floor. An unchanged score ties and an improvement holds the floor. A regression in the aggregate or any criterion fails a comparable paired run. Account for variance in the benchmark before declaring a guard. Status defaults to `open` and does not change the benchmark fingerprint.
+
+`compare` defaults to JSON and accepts `--json`. Top-level `base` is the Git commit SHA. Read `pairs[].base.score`, `pairs[].working.score`, `counts`, `changedInputs`, `warnings` and `regressedCriteria`. Inspect repeated results for noise. A proxy score alone cannot establish a user benefit. Review warnings also appear on stderr and in `--markdown`. These bounded source checks can miss indirect calls, macros, generated tables or tools selected at runtime. `scan` lists concrete warnings separately from review prompts about missing work bounds, optional dependencies or uncertain callers. Empty warnings do not certify a benchmark.
+
+Seeded tests and evaluators receive `APTLLM_SEEDS` as the ordered JSON array from the manifest. When `receiptSchema` is declared, return `receipt` as a JSON string encoding an object up to 256 KiB. Include a matching `schema` member for interoperability. A conflicting schema fails. Local baseline and ordinary comparison JSON retain the original string. Cases, Markdown and hosted Action outputs omit it. Keep local evidence private until reviewed.

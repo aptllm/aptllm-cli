@@ -17,7 +17,10 @@ import { workflowContent } from "./bin/workflow.mjs";
 
 test("manual template is the pinned generator output", () => {
   assert.equal(
-    readFileSync(new URL("./kit/aptllm-report.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n"),
+    readFileSync(
+      new URL("./kit/aptllm-report.yml", import.meta.url),
+      "utf8",
+    ).replaceAll("\r\n", "\n"),
     workflowContent(["default"], [{ evaluate: ["bun"] }], true),
   );
 });
@@ -159,36 +162,33 @@ test(
   },
 );
 
-test(
-  "timeout stops the worker as well as its waiting parent",
-  async (t) => {
-    const cwd = mkdtempSync(join(tmpdir(), "aptllm-timeout-"));
-    t.after(() => rmSync(cwd, { recursive: true, force: true }));
-    const script =
-      "require('node:fs').writeFileSync('started','1');setTimeout(()=>require('node:fs').writeFileSync('late','1'),2500)";
-    await assert.rejects(
-      runEvaluator(
-        process.execPath,
-        [
-          "-e",
-          "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'ignore'});setInterval(()=>{},1000)",
-          script,
-        ],
-        cwd,
-        {},
-        2000,
-      ),
-      (error) => {
-        assert.match(error.message, /timed out/);
-        assert.doesNotMatch(error.message, /could not confirm cleanup/);
-        return true;
-      },
-    );
-    assert(existsSync(join(cwd, "started")));
-    await new Promise((done) => setTimeout(done, 2650));
-    assert(!existsSync(join(cwd, "late")));
-  },
-);
+test("timeout stops the worker as well as its waiting parent", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "aptllm-timeout-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script =
+    "require('node:fs').writeFileSync('started','1');setTimeout(()=>require('node:fs').writeFileSync('late','1'),2500)";
+  await assert.rejects(
+    runEvaluator(
+      process.execPath,
+      [
+        "-e",
+        "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'ignore'});setInterval(()=>{},1000)",
+        script,
+      ],
+      cwd,
+      {},
+      2000,
+    ),
+    (error) => {
+      assert.match(error.message, /timed out/);
+      assert.doesNotMatch(error.message, /could not confirm cleanup/);
+      return true;
+    },
+  );
+  assert(existsSync(join(cwd, "started")));
+  await new Promise((done) => setTimeout(done, 2650));
+  assert(!existsSync(join(cwd, "late")));
+});
 
 test("local failures are bounded", async () => {
   await assert.rejects(
@@ -204,5 +204,353 @@ test("local failures are bounded", async () => {
   await assert.rejects(
     runEvaluator("aptllm-missing-command", [], process.cwd(), {}, 5000),
     /command unavailable/,
+  );
+});
+
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+function stagedProject(t) {
+  const cwd = mkdtempSync(join(tmpdir(), "aptllm validation "));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const write = (path, text) => writeFileSync(join(cwd, path), text);
+  const git = (...args) => execFileSync("git", args, { cwd, stdio: "pipe" });
+  const env = {
+    ...process.env,
+    APTLLM_SEEDS: "unexpected",
+    INPUT_CHALLENGE: "default",
+  };
+  delete env.GITHUB_OUTPUT;
+  delete env.GITHUB_STEP_SUMMARY;
+  const run = (...args) =>
+    spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("./bin/aptllm.mjs", import.meta.url)), ...args],
+      { cwd, env, encoding: "utf8" },
+    );
+  function ok(...args) {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const spec = {
+    title: "Owner",
+    solution: "cost.txt",
+    metric: "bytes",
+    direction: "min",
+    inputs: ["test.mjs", "score.mjs"],
+    evaluate: ["node", "score.mjs"],
+    validate: ["node", "test.mjs"],
+    timeoutMs: 5000,
+  };
+  const save = () => write("aptllm.json", JSON.stringify(spec));
+  const commit = () => {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Tester",
+      "-c",
+      "user.email=test@example.org",
+      "commit",
+      "-qm",
+      "control",
+    );
+  };
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  write("cost.txt", "7");
+  write(
+    "test.mjs",
+    `import fs from "node:fs";
+    const n = Number(fs.readFileSync("cost.txt"));
+    if(n === 4) throw Error("unrelated crash");
+    if(n < 3) { console.log('{"rejected":true}'); process.exit(1); }
+    fs.writeFileSync("cost.txt","9999");`,
+  );
+  write(
+    "score.mjs",
+    `import fs from "node:fs";
+    const score = Number(fs.readFileSync("cost.txt"));
+    if(score < 3) throw Error("invalid candidate was measured");
+    console.log(JSON.stringify({score, cases:{one:score}}))`,
+  );
+  save();
+  commit();
+  return { cwd, env, write, spec, save, commit, run, ok };
+}
+
+test("gates run before scoring in fresh trees and reject better but incorrect solutions", (t) => {
+  const { cwd, env, write, spec, save, run, ok } = stagedProject(t);
+  const plan = ok("check");
+  assert.equal(plan.validation, "pending");
+  assert.equal(ok("check", "--validate").validation, "passed");
+  assert.equal(ok("baseline").score, 7);
+  const { validate } = spec;
+  delete spec.validate;
+  save();
+  assert.notEqual(ok("check").benchmark, plan.benchmark);
+  assert.notEqual(run("check", "--validate").status, 0);
+  spec.validate = validate;
+  save();
+  write("cost.txt", "1");
+  assert.equal(
+    ok("compare", "--base", "HEAD", "--dry-run").validation,
+    "pending",
+  );
+  for (const args of [
+    ["check", "--validate"],
+    ["check", "--all", "--validate"],
+    ["baseline"],
+    ["baseline", "--all"],
+  ]) {
+    const r = run(...args);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /validation failed/i);
+    assert.doesNotMatch(r.stderr, /was measured/);
+  }
+  for (const args of [[], ["--cases"]]) {
+    const r = run("compare", "--base", "HEAD", "--repeat", "2", ...args);
+    assert.equal(r.status, 1, r.stderr);
+    const data = JSON.parse(r.stdout);
+    assert.equal(data.counts.invalid, 2);
+    assert.equal(data.counts.improved, 0);
+    assert.equal(data.summary.valid, 0);
+    assert.equal(data.pairs[1].working.score, null);
+    assert.equal(data.pairs[1].working.validation, "failed");
+  }
+  env.GITHUB_OUTPUT = join(cwd, "output");
+  assert.equal(run("action").status, 1);
+  assert.equal(existsSync(env.GITHUB_OUTPUT), false);
+  write("test.mjs", 'throw Error("private detail")');
+  assert.doesNotMatch(run("action").stderr, /private detail/);
+  spec.validate = ["unavailable-aptllm-test-binary"];
+  save();
+  assert.equal(ok("check").validation, "pending");
+  assert.notEqual(run("baseline").status, 0);
+});
+
+test("mutation controls require explicit rejection, catch survivors and ignore crashes", (t) => {
+  const { cwd, write, run, ok } = stagedProject(t);
+  for (const [path, n] of [
+    ["wrong", "1"],
+    ["slow", "2"],
+    ["crash", "4"],
+    ["valid", "6"],
+  ])
+    write(path, n);
+  assert.equal(
+    ok("check", "--reject", "wrong", "--reject", "slow").rejected,
+    2,
+  );
+  assert.match(run("check", "--reject", "valid").stderr, /survived/i);
+  assert.match(run("check", "--reject", "crash").stderr, /explicit rejection/i);
+  assert.notEqual(run("check", "--reject", "../outside").status, 0);
+  assert.equal(readFileSync(join(cwd, "cost.txt"), "utf8"), "7");
+  write("cost.txt", "1");
+  assert.match(run("check", "--reject", "wrong").stderr, /validation failed/i);
+});
+
+test("guard status changes guidance and comparisons without invalidating historical pins", (t) => {
+  const { spec, save, write, run, ok } = stagedProject(t);
+  const pin = ok("check").benchmark;
+  spec.status = "guard";
+  save();
+  assert.equal(ok("list")[0].status, "guard");
+  assert.equal(ok("scan").challenges[0].status, "guard");
+  assert.match(run("guide").stdout, /regression guard/i);
+  assert.equal(ok("check").benchmark, pin);
+  write("cost.txt", "5");
+  const c = ok("compare", "--base", "HEAD", "--json");
+  assert.equal(c.counts.improved, 0);
+  assert.equal(c.pairs[0].verdict, "held");
+  write("cost.txt", "9");
+  assert.equal(run("compare", "--base", "HEAD").status, 1);
+  spec.status = "solved";
+  save();
+  assert.equal(run("check").status, 1);
+});
+
+test("declared local receipts and ordered seeds survive staging without reaching Actions", (t) => {
+  const { cwd, env, spec, save, write, ok, run } = stagedProject(t);
+  spec.receiptSchema = "contract.v1";
+  save();
+  const text = JSON.stringify({ ok: true, private: "local-only" });
+  write(
+    "score.mjs",
+    "console.log(JSON.stringify({score:3,receipt:" +
+      JSON.stringify(text) +
+      "}))",
+  );
+  assert.equal(ok("baseline").receipt, text);
+  for (const bad of [undefined, 123, "invalid", '{"schema":"wrong"}']) {
+    write(
+      "score.mjs",
+      "console.log(JSON.stringify(" +
+        JSON.stringify({ score: 3, receipt: bad }) +
+        "))",
+    );
+    assert.match(run("baseline").stderr, /receipt/i);
+  }
+  spec.seeds = [19, 7];
+  spec.criteria = [{ name: "bytes", weight: 1, direction: "min" }];
+  spec.evaluate = { command: spec.evaluate };
+  save();
+  write("test.mjs", 'if(process.env.APTLLM_SEEDS!=="[19,7]") process.exit(1)');
+  write(
+    "score.mjs",
+    `const seeds=JSON.parse(process.env.APTLLM_SEEDS);
+    console.log(JSON.stringify({samples:seeds.map(seed=>({seed,metrics:{bytes:3}})),
+      receipt: JSON.stringify({schema:"contract.v1", private:"local-only"})}))`,
+  );
+  assert.match(ok("baseline").receipt, /local-only/);
+  assert.match(
+    ok("compare", "--base", "HEAD").pairs[0].working.receipt,
+    /local-only/,
+  );
+  env.GITHUB_OUTPUT = join(cwd, "output");
+  assert.equal(run("action").status, 0);
+  assert.doesNotMatch(
+    readFileSync(env.GITHUB_OUTPUT, "utf8"),
+    /local-only|receipt/,
+  );
+});
+
+test("review warnings identify new proxy risks without blocking measurements", (t) => {
+  const { spec, save, write, commit, run, ok } = stagedProject(t);
+  spec.metric = "LLVM IR work units and heap bytes";
+  spec.solution = "lib.rs";
+  delete spec.validate;
+  write("lib.rs", "fn cost() {}\n");
+  write("score.mjs", "console.log(JSON.stringify({score:3}))");
+  save();
+  commit();
+  assert.deepEqual(ok("compare", "--base", "HEAD").warnings, []);
+  write(
+    "lib.rs",
+    "#[inline(never)]\n#[cold]\nfn in_place_merge_sort_desc() {}\nstruct JsonReader;\nstatic LUT: [u32; 32_768] = [0; 32_768];\n" +
+      "// more\n".repeat(201),
+  );
+  const result = run("compare", "--base", "HEAD");
+  assert.equal(result.status, 0);
+  const data = JSON.parse(result.stdout);
+  for (const warning of [
+    /200/,
+    /inline/,
+    /cold/,
+    /4 KiB/,
+    /parser/i,
+    /sort/i,
+  ]) {
+    assert.match(data.warnings.join(" "), warning);
+    assert.match(result.stderr, warning);
+    assert.match(
+      run("compare", "--base", "HEAD", "--markdown").stdout,
+      warning,
+    );
+  }
+  write("lib.rs", "static LUT: [u32; 1024] = [0; 1024];\n");
+  assert.deepEqual(ok("compare", "--base", "HEAD").warnings, []);
+  spec.solution = "job.py";
+  spec.metric = "Peak tracemalloc bytes";
+  save();
+  write(
+    "job.py",
+    'import subprocess\nsubprocess.check_output(["cargo", "metadata"])\n',
+  );
+  const scan = ok("scan").challenges[0];
+  assert.match(scan.warnings.join(" "), /cargo/);
+  assert.match(scan.review.join(" "), /work budget/);
+});
+
+test("scan distinguishes isolated probes, real callers and optional tools", (t) => {
+  const { cwd, write, spec, save, ok } = stagedProject(t);
+  mkdirSync(join(cwd, "src"));
+  Object.assign(spec, {
+    solution: "src/lib.rs",
+    inputs: ["score.mjs", "probe.rs"],
+  });
+  delete spec.validate;
+  write(
+    "src/lib.rs",
+    "pub(crate) fn shortcut() -> usize { 3 }\n#[cfg(test)]\nmod tests {\nfn demo(){shortcut();}\n}\n",
+  );
+  write("probe.rs", "fn main(){ shortcut(); }");
+  save();
+  const scan = () => ok("scan").challenges[0];
+  assert.match(scan().warnings.join(" "), /shortcut/);
+  write("src/owner.rs", "fn production(){ shortcut(); }");
+  assert.equal(scan().warnings, undefined);
+  spec.solution = "src/owner.py";
+  write(
+    spec.solution,
+    'import subprocess\nif args.build:\n    subprocess.run(["cargo","build"])',
+  );
+  save();
+  assert.equal(scan().warnings, undefined);
+  assert.match(scan().review.join(" "), /cargo/);
+});
+
+test("work growth and semantic errors are independent mutation controls", (t) => {
+  const { write, ok, run } = stagedProject(t);
+  write(
+    "test.mjs",
+    `import {readFileSync} from "node:fs";
+    const mode=Number(readFileSync("cost.txt"));
+    const work=n=>mode === 5 ? n*n : n;
+    const output=mode === 6 ? 0 : 42;
+    if (output !== 42 || work(64)>2*work(32)) {
+      console.log('{"rejected":true}'); process.exit(1);
+    }`,
+  );
+  write("quadratic", "5");
+  write("incorrect", "6");
+  assert.equal(
+    ok("check", "--reject", "quadratic", "--reject", "incorrect").rejected,
+    2,
+  );
+  write("cost.txt", "5");
+  const r = run("compare", "--base", "HEAD");
+  assert.equal(r.status, 1);
+  assert.equal(JSON.parse(r.stdout).counts.invalid, 1);
+});
+
+test("authoring, negative controls and benchmark identity are portable", (t) => {
+  const { cwd, spec, save, write, ok, run } = stagedProject(t);
+  Object.assign(spec, { solution: "value", metric: "cost", inputs: [] });
+  write("value", "7");
+  save();
+  assert.equal(
+    ok("check").benchmark,
+    "20a4a2fed78dcd67f23be794e0f979a84c14d582ddbd72319608d60595b01e8b",
+  );
+  delete spec.validate;
+  save();
+  assert.equal(
+    ok("check").benchmark,
+    "d67d0fe8c19cbca666acbb6de219c76857503a92629e7cb8846737cb90da81b5",
+  );
+  const args = [
+    "--challenge",
+    "shipping",
+    "setup",
+    "cost.txt",
+    "score.mjs",
+    "min",
+    "test.mjs",
+    "--manifest-only",
+    "--status",
+    "guard",
+    "--validate",
+  ];
+  assert.equal(run(...args, "[]").status, 1);
+  assert.equal(run(...args, '["node","test.mjs"]').status, 0);
+  const manifest = JSON.parse(
+    readFileSync(join(cwd, "challenges/shipping/aptllm.json")),
+  );
+  assert.deepEqual(manifest.validate, ["node", "test.mjs"]);
+  assert.equal(manifest.status, "guard");
+  assert.equal(
+    ok("check", "--challenge", "shipping", "--validate").validation,
+    "passed",
   );
 });

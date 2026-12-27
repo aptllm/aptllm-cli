@@ -54,6 +54,7 @@ try {
       "bin/zod.mjs",
       "bin/supervise.mjs",
       "bin/measurements.mjs",
+      "bin/review.mjs",
       "bin/workflow.mjs",
       "kit/aptllm-evaluate.mjs",
       "kit/run.mjs",
@@ -422,12 +423,13 @@ try {
   assert.deepEqual(discovered, [
     {
       name: "quality",
+      status: "open",
       manifest: "challenges/quality/aptllm.json",
       check: "aptllm --challenge quality check",
       baseline: "aptllm --challenge quality baseline",
     },
   ]);
-  // Discovery checks paths without parsing manifests or invoking an evaluator.
+  // Discovery tolerates malformed manifests and never runs repository code.
   writeFileSync(file("aptllm.json"), "incomplete");
   assert.deepEqual(
     JSON.parse(cli("scan")).challenges.map((c) => c.name),

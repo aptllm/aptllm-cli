@@ -43,8 +43,7 @@ export function reviewNote(result) {
       (direction === "min" ? "lower" : "higher") +
       " is better. Both sides used the working evaluator.",
     "",
-    counts.improved +
-      " improved · " +
+    (result.status === "guard" ? counts.held + " held · " : counts.improved + " improved · ") +
       counts.tied +
       " tied · " +
       counts.regressed +
@@ -53,6 +52,9 @@ export function reviewNote(result) {
       " invalid",
     "",
   ];
+  if (result.status === "guard") lines.push("Regression guard. Preserve the existing floor.", "");
+  lines.push("Validation " + result.validation + ".", "");
+  for (const warning of result.warnings) lines.push("**Review** " + literal(warning), "");
   if (result.changedInputs.length)
     lines.push(
       "**Review required.** Benchmark inputs differ from the base or were missing there (" +
