@@ -76,14 +76,12 @@ function opportunities(root, sizes) {
   const candidates = [...sizes.keys()].filter(
     (p) => language(p) && !p.startsWith("-"),
   );
-  const priority = (p) =>
-    /(?:^|[/_.-])(?:bench(?:marks?|es)?|eval|receipt|measure)(?:[/_.-]|$)/i.test(
-      p,
-    )
-      ? 0
-      : /(?:^|[/_.-])(?:test|tests|spec|specs)(?:[/_.-]|$)/i.test(p)
-        ? 1
-        : 2;
+  const dedicatedTest = /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|(?:^|[\/._-])(?:spec|tests?)\.[^.]+$/i;
+  const priority = (p) => {
+    if (dedicatedTest.test(p)) return 2;
+    if (/(?:^|[/_.-])(?:bench(?:marks?|es)?|eval|receipt|measure)(?:[/_.-]|$)/i.test(p)) return 0;
+    return /(?:^|[/_.-])(?:tests?|specs?)(?:[/_.-]|$)/i.test(p) ? 2 : 1;
+  };
   candidates.sort(
     (a, b) => priority(a) - priority(b) || a.localeCompare(b, "en"),
   );
@@ -176,7 +174,7 @@ function opportunities(root, sizes) {
         "Fix the generation budget and count distinct valid cases against a trusted reference.",
         3,
       ];
-    else if (test && !/(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|[._-](?:spec|tests?)\.[^.]+$/i.test(path))
+    else if (test && !dedicatedTest.test(path))
       idea = [
         "Measure " + stem,
         "Time per operation",
@@ -187,7 +185,7 @@ function opportunities(root, sizes) {
     if (!idea) continue;
     // Dedicated tests are guard evidence, not allocation targets.
     if (idea[0].startsWith("Reduce allocations in ") &&
-        /(?:^|\/)(?:tests?|__tests__)\/|(?:^|\/)tests?[_-]|[._-](?:spec|tests?)\.[^.]+$/i.test(path))
+        dedicatedTest.test(path))
       continue;
     const [title, metric, evidence, guard, rank] = idea;
     suggestions.push({
@@ -1814,6 +1812,22 @@ function main() {
       }
     }
     const plans = names.map(name => ({ name, ...inspect(name) }));
+    if (checkAll) {
+      const editors = new Map();
+      for (const {name, spec} of plans) {
+        for (const path of editableFiles(spec)) {
+          if (!editors.has(path)) editors.set(path, []);
+          editors.get(path).push(name);
+        }
+      }
+      for (const {name, spec} of plans) {
+        const overlap = spec.inputs.filter(path => editors.has(path));
+        if (!overlap.length) continue;
+        const sources = new Set(overlap.flatMap(path => editors.get(path)));
+        console.error("Editing " + [...sources].join(", ") + " changes fixed inputs for " + name +
+          " (" + overlap.join(", ") + "). Compare changes separately or review changedInputs.");
+      }
+    }
     if (command === "baseline")
       for (const { spec } of plans) verifyDatasets(spec.evaluate);
     return plans.map(({ name, spec, benchmark, candidate, fixtures }) =>

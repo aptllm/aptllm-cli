@@ -115,6 +115,8 @@ In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regression
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
 
+When an editable file in one challenge is a fixed input in another, `check --all` warns on stderr. Compare each change separately or review `changedInputs` before attributing a score gain.
+
 After a rename, `check --all` and `setup --all --dry-run` warn on stderr about stale or missing challenge names in generated repository workflows. Use `aptllm check --all --require-workflow` in CI to require the generated workflow and matching literal challenge lists in both jobs. This checks the generator's layout only. Custom workflows can keep using ordinary checks. Review local changes before updating the file. These options require CLI 0.6.0 or later.
 
 In CLI 0.6.1 and later, use `aptllm check --all --report-only quality --require-workflow` when only `quality` should report. Pass multiple names separated by commas. Every manifest is still checked. Both generated jobs must cover exactly those names once. Omit `--require-workflow` for advisory checks. This command leaves workflows and public sharing settings unchanged.
@@ -144,7 +146,7 @@ If there are no challenges yet, first run `aptllm --challenge quality setup solu
 
 ## Measure a change
 
-From your project root, run `aptllm scan .` to find installed challenges and other benchmark hints. The scan also returns up to eight opportunities with source paths, suggested metrics and correctness checks. These are static hints from up to 256 source files (8 MiB). Review dependencies, hardware and API costs even when there is no warning. Scanning executes no repository code. The commands shown for each manifest run from that project’s root. Use `check` first and skip setup for existing challenges. Review the evaluator before executing it. For example, if `evaluate.py` reads `solution.py` and prints only JSON like `{"score":7}` with higher scores winning, run
+From your project root, run `aptllm scan .` to find installed challenges and other benchmark hints. The scan also returns up to eight opportunities with source paths, suggested metrics and correctness checks. The scan inspects benchmark candidates first, then ordinary source files, then dedicated tests. `opportunitiesLimited` means the scan reached a source inspection limit (256 files or 8 MiB) with candidates left or found more than eight suggestions. `limited` tracks separate limits on file discovery and benchmark hints. Review dependencies, hardware and API costs even when there is no warning. Scanning executes no repository code. The commands shown for each manifest run from that project’s root. Use `check` first and skip setup for existing challenges. Review the evaluator before executing it. For example, if `evaluate.py` reads `solution.py` and prints only JSON like `{"score":7}` with higher scores winning, run
 
 ```sh
 aptllm try solution.py evaluate.py max

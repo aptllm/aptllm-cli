@@ -92,6 +92,20 @@ try {
   assert.equal(cli("--version").trim(), pack.version);
   // An unrelated project without Git metadata, supported source extensions,
   // a package manager, or GitHub integration.
+  {
+    const workspace = file("scan-budget");
+    for (const dir of ["tests","src/a","src/b","src/core"]) mkdirSync(join(workspace,dir),{recursive:true});
+    const scan = () => JSON.parse(run(file("node_modules/.bin/aptllm"),["scan","."],{},workspace));
+    const source = "fn parse() {} #[test] fn roundtrip() { parse(); }";
+    for (const dir of ["a","b"]) writeFileSync(join(workspace,"src",dir,"tests.rs"),source);
+    assert.deepEqual(scan().opportunities,[]);
+    for (let i=0;i<260;i++) writeFileSync(join(workspace,"tests",i+".rs"),source);
+    for (let i=0;i<5;i++) writeFileSync(join(workspace,"src/core",i+".rs"),source);
+    const result = scan();
+    assert.equal(result.opportunitiesLimited,true);
+    assert.equal(result.opportunities.length,5);
+    assert(result.opportunities.every(item=>item.path.startsWith("src/core/")));
+  }
   const project = file("model lab");
   mkdirSync(join(project,"packages","routing","fixtures"),{recursive:true});
   const local = (...args) => run(file("node_modules/.bin/aptllm"),args,{},project);
@@ -640,6 +654,13 @@ try {
   assert.equal(advisory.stderr, "");
   const secondPath = file("challenges/second/aptllm.json");
   const secondManifest = readFileSync(secondPath);
+  const other = JSON.parse(secondManifest);
+  writeFileSync(file("other.txt"),"2");
+  writeFileSync(secondPath,JSON.stringify({...other,solution:"other.txt",inputs:[...other.inputs,"solution.txt"]}));
+  const warning = spawnSync(file("node_modules/.bin/aptllm"), scoped, {cwd,encoding:"utf8"});
+  assert.equal(warning.status,0,warning.stderr);
+  assert.equal(JSON.parse(warning.stdout).length,2);
+  assert.match(warning.stderr,/Editing quality changes fixed inputs for second .*solution.txt/);
   writeFileSync(secondPath, "{}");
   assert.throws(() => cli(...scoped));
   writeFileSync(secondPath, secondManifest);
