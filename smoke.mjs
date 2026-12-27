@@ -212,7 +212,7 @@ try {
     assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
     const preview = profiled("setup","--all","--dry-run");
     assert.match(preview,/Prepare pinned datasets/);
-    assert.match(preview,/aptllm-cli@d26fb42edaaa91daf60602acaddd90d11fdd42c1/);
+    assert.match(preview,/aptllm-cli@f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae/);
     run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
     run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
       "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
@@ -489,7 +489,10 @@ try {
     const resultPath = file("shared-output");
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality", GITHUB_OUTPUT:resultPath});
     assert.equal(readFileSync(resultPath,"utf8"),reported);
-    assert.throws(()=>cli("setup","--all","--dry-run"),/compatible Action pin/);
+    const preview = cli("setup","--all","--dry-run");
+    assert.match(preview,/aptllm-cli@f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae/);
+    assert.match(preview,/ref: f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae/);
+    assert.deepEqual(JSON.parse(readFileSync(manifest)).inputs,{shared,extra:[]});
     declare(["bench.go"]);
     assert.deepEqual(JSON.parse(cli("check")).inputs,["bench.go",...flat.inputs]);
     assert.notEqual(JSON.parse(cli("check")).benchmark,check.benchmark);

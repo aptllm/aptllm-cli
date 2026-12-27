@@ -8,17 +8,17 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.6.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.7.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.6.1
-curl -fsSLO "$release/aptllm-cli-0.6.1.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.7.0
+curl -fsSLO "$release/aptllm-cli-0.7.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.6.1.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.7.0.tgz
 aptllm --version
 ```
 
@@ -190,7 +190,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@d26fb42edaaa91daf60602acaddd90d11fdd42c1
+      - uses: aptllm/aptllm-cli@f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae
         id: trial
         with:
           challenge: default
@@ -233,7 +233,7 @@ Every seed must satisfy the declared limits. A passing mean cannot rescue a fail
 
 ## Help contributors choose a first benchmark
 
-In development builds, an optional root `aptllm.project.json` can recommend a starter, group challenges and point to project instructions. Use existing challenge names and repository-relative Markdown paths.
+In CLI 0.7.0 and later, an optional root `aptllm.project.json` can recommend a starter, group challenges and point to project instructions. Use existing challenge names and repository-relative Markdown paths.
 
 ```json
 {
@@ -257,14 +257,14 @@ Run `aptllm check --group quick` or `aptllm baseline --group full` to select a g
 
 ## Check the cases behind the average
 
-In development builds, run `aptllm compare --base HEAD --cases` when your evaluator also emits a top-level `cases` object keyed by stable case identifiers. Each numeric value must follow the benchmark direction. The CLI reports improved, regressed and unchanged counts separately for each pair. It keeps the original score and verdict even if different cases move in opposite directions.
+In CLI 0.7.0 and later, run `aptllm compare --base HEAD --cases` when your evaluator also emits a top-level `cases` object keyed by stable case identifiers. Each numeric value must follow the benchmark direction. The CLI reports improved, regressed and unchanged counts separately for each pair. It keeps the original score and verdict even if different cases move in opposite directions.
 
 Both sides must return the same distinct keys. Missing, extra or duplicate keys fail the comparison. Use 1 to 4,096 finite values with nonempty keys up to 256 bytes each. The evaluator output limit is 1 MiB. No extra evaluations run. The comparison summary omits case keys and values. Action results omit the case map. Keep sensitive material out of evaluator logs.
 
 ## Share fixed inputs across benchmarks
 
-Development builds accept `"inputs": {"shared":"challenges/common.json","extra":["checks/search.py"]}` in a challenge manifest. Put a nonempty JSON array of repository-relative file paths in the shared file. The optional extra paths belong to this challenge. Use literal file names. Nested declarations, symlinks, duplicates, path collisions and overlaps with editable paths are rejected.
+CLI 0.7.0 and later accept `"inputs": {"shared":"challenges/common.json","extra":["checks/search.py"]}` in a challenge manifest. Put a nonempty JSON array of repository-relative file paths in the shared file. The optional extra paths belong to this challenge. Use literal file names. Nested declarations, symlinks, duplicates, path collisions and overlaps with editable paths are rejected.
 
 Run `aptllm --challenge NAME check` or `aptllm --challenge NAME compare --base HEAD --dry-run` to review the expanded paths. Expansion sorts by ASCII path. An equivalent sorted flat list has the same fingerprint. Existing flat lists keep their original order. Review fingerprints before migrating unsorted lists. The declaration stays outside the evaluator directory. Shared input content affects every consuming fingerprint. The 64-input limit still applies after expansion.
 
-For connected repositories, wait for compatible platform discovery and an updated Action pin before adopting this format. Existing generated workflows use an older Action. Setup refuses to generate an incompatible workflow. Use flat inputs for older CLI versions, standalone helpers and legacy runners.
+For connected repositories, confirm that your platform supports shared inputs before migrating. Run `aptllm setup --all --dry-run` and review the Action and sender revisions together. Existing workflows keep their pins. Preserve any reporting restrictions when updating them. Older CLI versions, standalone helpers and legacy runners require flat inputs.
