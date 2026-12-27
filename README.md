@@ -8,17 +8,17 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.7.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.8.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.7.0
-curl -fsSLO "$release/aptllm-cli-0.7.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.8.0
+curl -fsSLO "$release/aptllm-cli-0.8.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.7.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.8.0.tgz
 aptllm --version
 ```
 
@@ -206,7 +206,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae
+      - uses: aptllm/aptllm-cli@bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9
         id: trial
         with:
           challenge: default
@@ -285,7 +285,7 @@ Run `aptllm --challenge NAME check` or `aptllm --challenge NAME compare --base H
 
 For connected repositories, confirm that your platform supports shared inputs before migrating. Run `aptllm setup --all --dry-run` and review the Action and sender revisions together. Existing workflows keep their pins. Preserve any reporting restrictions when updating them. Older CLI versions, standalone helpers and legacy runners require flat inputs.
 
-## Read native JSON reports in development builds
+## Read native JSON reports with CLI 0.8.0 or later
 
 For scalar benchmarks, use an execution profile with a numeric JSON Pointer and an explicit positive multiplier and unit.
 

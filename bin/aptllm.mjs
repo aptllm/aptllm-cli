@@ -838,9 +838,8 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
-  if (specs.some(spec => spec.evaluate.result)) throw Error("Native result selectors require a compatible Action pin");
   const workflow = ".github/workflows/aptllm-report.yml";
-  const pin = "f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae";
+  const pin = "bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9";
   const lines = [
     "name: AptLLM repository measurements",
     "on:",
