@@ -1,6 +1,6 @@
 # AptLLM CLI and GitHub Action
 
-**Measure your change before you commit.** In a project with a trusted benchmark, edit the solution and run `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress`. Replace NAME with a name from `aptllm list`. Both sides run the current evaluator. HEAD supplies the committed solution and the working tree includes unstaged edits. Matching solution hashes mean the measured files are identical. Share the scores, hashes and any changed inputs in your pull request.
+**Measure your change before you commit.** In a project with a trusted benchmark, edit the solution and run `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress`. Replace NAME with a name from `aptllm list`. Both sides run the current evaluator. HEAD supplies the committed solution and the working tree includes unstaged edits. Matching solution hashes mean the measured bytes are identical. Check `changedModes` for executable flag changes. Share the scores, hashes and any changed inputs in your pull request.
 
 Keep benchmark rules, tests and review decisions in your repository. You need Node.js 24+, npm and your evaluator's own toolchain. No AptLLM token or platform checkout is needed to measure a result.
 
@@ -83,7 +83,7 @@ Use an object for `evaluate` when a package needs its own working directory, sev
 }
 ```
 
-Only `command` is required inside the object. All declared paths are repository-relative. The command arguments resolve from `cwd`, which defaults to the staged root. Include your dependency lockfiles in `inputs` and prepare a matching runtime separately. Use `env` for public, literal, uppercase settings. Keep secrets out of the manifest. The benchmark covers the declared settings, editable paths, dataset identities and fixed inputs. It cannot attest to the installed runtime.
+Only `command` is required inside the object. All declared paths are repository-relative. The command arguments resolve from `cwd`, which defaults to the staged root. Include your dependency lockfiles in `inputs` and prepare a matching runtime separately. Use `env` for public, literal, uppercase settings. Toolchain, runtime, credential and loader settings are reserved. The CLI stages only declared files, preserving the owner execute flag. On POSIX systems the timeout applies to the evaluator process group. Windows stops the direct child. Keep secrets out of the manifest. The benchmark covers the declared settings, editable paths, dataset identities and fixed inputs. It cannot attest to the installed runtime.
 
 Prepare data separately using your project's existing source and license instructions. Store each object under its lowercase SHA-256 in an absolute cache directory outside the checkout. For the example fixture run
 
@@ -146,9 +146,19 @@ After a rename, `check --all` and `setup --all --dry-run` warn on stderr about s
 
 In CLI 0.6.1 and later, use `aptllm check --all --report-only quality --require-workflow` when only `quality` should report. Pass multiple names separated by commas. Every manifest is still checked. Both generated jobs must cover exactly those names once. Omit `--require-workflow` for advisory checks. This command leaves workflows and public sharing settings unchanged.
 
+## Reading repeated comparisons
+
+Each comparable pair retains both measurements. The JSON `summary` describes valid pairs using the minimum, median, mean and maximum for each side and for the paired differences. Delta means working minus base, including when lower is better. Check `excluded`, guard failures, `changedInputs` and `regressedCriteria` before interpreting a change. A small delta alone cannot establish a reliable improvement. Separate evaluators have different fingerprints and receive no combined verdict or summary.
+
+To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.
+
 ## Upgrading from 0.5.0
 
 For repeated benchmarks with per-metric limits, every seed and the aggregate must pass. These benchmarks get a new fingerprint. Establish a fresh baseline and confirm hosted support before enabling reports. Existing workflow files stay untouched. Preview the new Action and sender pins with `aptllm setup --all --dry-run` and review both pins together.
+
+## Reviewing an older workflow
+
+If your workflow runs a reporter from your project checkout, use `aptllm setup --all --dry-run` to preview a replacement. Review the selected challenges and triggers before applying changes. Keep the same reporting scope. Only the separate, pinned reporter needs `id-token: write`. Keep any dependency installation and project code in the evaluation job. Check both jobs with `aptllm check --all --require-workflow`. This validates generated challenge coverage only. Review permissions and job steps directly.
 
 ## Optional GitHub reporting
 
@@ -166,7 +176,7 @@ If there are no challenges yet, first run `aptllm --challenge quality setup solu
 1. Review each manifest, its evaluator and the runtimes it needs. Run `aptllm --challenge NAME check` and `aptllm --challenge NAME baseline` for each trusted challenge. Review changes in an isolated checkout without secrets.
 2. Review the one generated file at `.github/workflows/aptllm-report.yml`. Add any required toolchain setup to the evaluation job. The workflow lists each approved challenge explicitly. When adding a challenge, review the updated preview. The CLI preserves a differing workflow.
 3. Merge on the default branch. Before setting any variables, manually dispatch **AptLLM repository measurements** to test evaluation in GitHub Actions. Each challenge runs on the same hosted runner, so only include trusted code. The reporting job has a separate runner, checks out the pinned sender and uses GitHub identity. It never checks out your project.
-4. In [AptLLM](https://app.aptllm.com/), select only your repository in the GitHub App, then connect it and confirm the expected revision and challenges. Once the host accepts reporting, set the repository Actions variable `APTLLM_PLATFORM_ORIGIN` to the API origin, for example `https://api.aptllm.com`. No personal access token or AptLLM secret is required. Dispatch again to verify the first report. Future default-branch pushes run the workflow automatically. If the revision is still syncing, refresh repository status and rerun on the current revision.
+4. In [AptLLM](https://app.aptllm.com/), select only your repository in the GitHub App, then connect it and confirm the expected revision and challenges. Once the host accepts reporting, set the repository Actions variable `APTLLM_PLATFORM_ORIGIN` to the API origin, for example `https://api.aptllm.com`. No personal access token or AptLLM secret is required. Dispatch again to verify the first report. New workflows generated by `setup --all` also run on default-branch pushes once configured. Single-challenge setup keeps manual dispatch. Existing triggers stay under your control. If the revision is still syncing, refresh repository status and rerun on the current revision.
 5. Check the reported score and fingerprint in the workspace. Reporting does not publish workspace results. Workflow logs, job summaries and source in public GitHub repositories are public. Keep sensitive experiments in private environments.
 
 ## Measure a change
@@ -184,7 +194,7 @@ aptllm baseline
 
 `try` measures a proposed single-score challenge in a temporary directory. It does not install files, read an existing scoring configuration or submit results. Supply the direction explicitly. If the score looks right, repeat the arguments with `setup --dry-run` to preview the files without executing the evaluator. The installed baseline should have the same fingerprint. For existing manifests including weighted or repeated metrics, use `baseline` directly.
 
-Use `min` for lower scores. Append required fixture paths after the direction. Setup writes a manifest, workflow, helpers and contributor guidance. Review the diff before committing. With an existing manifest, skip setup and use `aptllm --challenge NAME check` and `aptllm --challenge NAME baseline`. Compare scores with matching benchmark fingerprints and environments after editing just the solution.
+Use `min` for lower scores. Append required fixture paths after the direction. Setup writes a manifest, a manual workflow and contributor guidance. It uses the same pinned Action and sender as `setup --all`. The reporting job loads only the pinned sender and receives the benchmark fingerprint. Review the diff before committing. With an existing manifest, skip setup and use `aptllm --challenge NAME check` and `aptllm --challenge NAME baseline`. Compare scores with matching benchmark fingerprints and environments after editing just the solution.
 
 ## Compare an edit without a checkout
 
@@ -204,7 +214,7 @@ Scan and check do not run the evaluator. Try, baseline, compare and the Action e
 
 ## Measure in an existing workflow
 
-The standalone Action is optional. The setup workflow already includes its own evaluator and can report separately when configured. For an existing repository, add a measurement job like this one. Pin the release commit SHA before adopting it in a long-lived workflow.
+The standalone Action is optional. The generated workflow uses the pinned Action for evaluation and can report separately when configured. For an existing repository, add a measurement job like this one. Pin the release commit SHA before adopting it in a long-lived workflow.
 
 ```yaml
 name: Benchmark
@@ -219,7 +229,7 @@ jobs:
         with:
           persist-credentials: false
       # Install any additional evaluator tools here.
-      - uses: aptllm/aptllm-cli@bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9
+      - uses: aptllm/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a
         id: trial
         with:
           challenge: default
@@ -318,3 +328,13 @@ aptllm inspect-results base.json edit.json --pointer /scores/success --direction
 ```
 
 Supply regular relative files up to 1 MiB each. The same conversion applies to both values. Verify source units and input equivalence yourself. This command reports file hashes, the delta and an unverified verdict. It cannot establish a verified pair, update a baseline or publish results.
+
+## Reproduce the vendored validator
+
+The package ships the validator for offline use. Maintainers can verify the checked-in bundle and license from the locked Zod source with Bun 1.4.4. This build tool is only needed for the verification step.
+
+```sh
+cd tools/vendor
+bun install --frozen-lockfile --ignore-scripts
+bun --no-env-file check.mjs
+```

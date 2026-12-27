@@ -52,6 +52,9 @@ try {
       "ZOD-LICENSE",
       "bin/aptllm.mjs",
       "bin/zod.mjs",
+      "bin/supervise.mjs",
+      "bin/measurements.mjs",
+      "bin/workflow.mjs",
       "kit/aptllm-evaluate.mjs",
       "kit/run.mjs",
       "kit/aptllm-report.ts",
@@ -137,13 +140,14 @@ try {
     assert.match(local("baseline",flag),/baseline --only .*\naptllm baseline --group .*\naptllm baseline --all/);
     assert.match(local("list",flag),/^aptllm list\n/);
   }
-  assert.throws(()=>local("try","--challenge","x","solve.py","eval.py","min"),/--challenge before try/);
+  assert.match(local("try","--challenge","x","--help"), /min\|max/);
   assert.throws(()=>local("try","solve.py","eval.py"),/Expected a scoring direction/);
   assert.throws(()=>local("try","solve.py","eval.py","min","--command","[]"),/either a positional evaluator or --command/);
   const schema = JSON.parse(local("schema"));
   assert(schema.required.includes("evaluate"));
   assert.equal(schema.properties.inputs.anyOf[0].maxItems,64);
-  assert.equal(schema.properties.inputs.uniqueItems,true);
+  assert.equal(schema.properties.inputs.anyOf[0].uniqueItems,true);
+  assert.equal(schema.properties.inputs.anyOf[1].properties.extra.uniqueItems,true);
   assert.equal(schema.properties.evaluate.anyOf[0].type,"array");
   const src = "packages/routing/planner.dsl";
   const data = "packages/routing/fixtures";
@@ -257,7 +261,7 @@ try {
     assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
     const preview = profiled("setup","--all","--dry-run");
     assert.match(preview,/Prepare pinned datasets/);
-    assert.match(preview,/aptllm-cli@bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9/);
+    assert.match(preview,/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a/);
     run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
     run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
       "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
@@ -278,7 +282,11 @@ try {
     writeFileSync(join(cacheDir,updated),corpus);
     configure({...evaluate,datasets:[{...dataset,sha256:updated}]});
     assert.notEqual(JSON.parse(single("check")).benchmark,pin);
-    for (const invalid of [{cwd:"../escape"},{editable:[src]},{env:{PATH:"."}},
+    for (const key of ["BASH_ENV","PYTHONPATH","CARGO_BUILD_RUSTC_WRAPPER","HTTP_PROXY","GIT_SSH_COMMAND","JAVA_TOOL_OPTIONS","TMP","RUSTC_WRAPPER"]) {
+      configure({...evaluate,env:{[key]:"bad"}});
+      assert.throws(()=>single("check"));
+    }
+    for (const invalid of [{cwd:".GiT"},{datasets:[{...dataset,path:".GIT/config"}]},{cwd:"../escape"},{editable:[src]},{env:{PATH:"."}},
         {datasets:[{...dataset,path:src}]},{datasets:[{...dataset,path:"../cache"}]},
         {editable:[data+"/alias.csv"]},{unknown:true}]) {
       configure({...evaluate,...invalid});
@@ -399,6 +407,17 @@ try {
   cli(...setup, "--mcp-origin", "https://app.example.org");
   assert.match(cli(...setup), /Already configured/);
   assert.equal(JSON.parse(cli("list"))[0].name, "quality");
+  const singleWorkflow = readFileSync(file(".github/workflows/aptllm-report.yml"), "utf8");
+  const [singleEvaluate, singleReport] = singleWorkflow.split("\n  report:");
+  assert(!singleEvaluate.includes("id-token: write"));
+  assert(!singleWorkflow.includes(".github/aptllm-report.ts") && !singleWorkflow.includes("  push:"));
+  assert.match(singleReport, /repository: aptllm\/aptllm-cli/);
+  assert.match(singleReport, /APTLLM_BENCHMARK:/);
+  assert(!existsSync(file(".github/aptllm-evaluate.mjs")));
+  assert.match(cli("setup","--all"), /Already configured/);
+  cli("check","--require-workflow","--all");
+  assert.deepEqual(JSON.parse(cli("check","--challenge=quality")), JSON.parse(cli("check")));
+  assert.throws(() => cli("--challenge","quality","check","--challenge","quality"),/once/);
   const discovered = JSON.parse(cli("scan", ".")).challenges;
   assert.deepEqual(discovered, [
     {
@@ -468,6 +487,18 @@ try {
   assert.equal(pair.base, git("rev-parse", "HEAD").trim());
   assert.notEqual(pair.baseSha256, pair.workingSha256);
   assert.equal(pair.counts.improved, 2);
+  assert.deepEqual(pair.summary.delta, {min:2,max:2,median:2,mean:2});
+  assert.equal(pair.summary.valid,2);
+  assert.equal(pair.summary.excluded,0);
+  const review = cli("compare","--base","HEAD","--repeat","2","--markdown");
+  assert.match(review,/Median paired difference .2. across 2 valid pairs/);
+  assert.match(review,/Benchmark inputs differ/);
+  assert(review.includes(pair.benchmark) && review.includes(pair.workingSha256));
+  assert(!review.includes("evaluate.mjs"));
+  assert.throws(()=>cli("compare","--base","HEAD","--markdown","--dry-run"),/requires a measured comparison/);
+  const isolated = run(file("node_modules/.bin/aptllm"),["compare","--base","HEAD","--dry-run"],
+    {GIT_DIR:file("no-such-repo"),GIT_WORK_TREE:"/invalid",GIT_CONFIG_COUNT:"1"});
+  assert.deepEqual(JSON.parse(isolated),previewPair);
   assert.deepEqual(pair.changedInputs, ["challenges/quality/aptllm.json", "evaluate.mjs"]);
   for (const row of pair.pairs)
     assert.deepEqual(row, {base: {score: 5}, working: {score: 7}, delta: 2, verdict: "improved"});
@@ -480,6 +511,7 @@ try {
     assert.equal(preview.workingBenchmark, pair.benchmark);
     assert.notEqual(preview.baseBenchmark, pair.benchmark);
     assert.equal(preview.baseEvaluator.sha256, createHash("sha256").update(readFileSync(file("old.mjs"))).digest("hex"));
+    assert.throws(()=>cli(...args, override, "--markdown"),/same evaluator/);
     const separate = JSON.parse(cli(...args, override, "--repeat", "2"));
     assert.equal(separate.baseBenchmark, preview.baseBenchmark);
     assert.equal(separate.workingBenchmark, preview.workingBenchmark);
@@ -580,8 +612,8 @@ try {
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality", GITHUB_OUTPUT:resultPath});
     assert.equal(readFileSync(resultPath,"utf8"),reported);
     const preview = cli("setup","--all","--dry-run");
-    assert.match(preview,/aptllm-cli@bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9/);
-    assert.match(preview,/ref: bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9/);
+    assert.match(preview,/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a/);
+    assert.match(preview,/ref: d22c3b135b781fa012aa9900015612f72199c11a/);
     assert.deepEqual(JSON.parse(readFileSync(manifest)).inputs,{shared,extra:[]});
     declare(["bench.go"]);
     assert.deepEqual(JSON.parse(cli("check")).inputs,["bench.go",...flat.inputs]);
@@ -617,8 +649,8 @@ try {
     assert.equal(paired.pairs[0].working.score,70);
     assert.equal(paired.pairs[0].delta,20);
     const nativeWorkflow = cli("setup","--all","--dry-run");
-    assert.match(nativeWorkflow,/aptllm-cli@bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9/);
-    assert.match(nativeWorkflow,/ref: bd017ffb7813426f1e9e58b1bc5e1d7b9273bdf9/);
+    assert.match(nativeWorkflow,/aptllm-cli@d22c3b135b781fa012aa9900015612f72199c11a/);
+    assert.match(nativeWorkflow,/ref: d22c3b135b781fa012aa9900015612f72199c11a/);
     const nativeOutput = file("native-output");
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality",GITHUB_OUTPUT:nativeOutput});
     assert.equal(readFileSync(nativeOutput,"utf8"),
@@ -708,6 +740,8 @@ try {
     assert.match(report.pairs[0].working.error, /Outside limits/);
     return true;
   });
+  assert.throws(() => cli("compare","--base","HEAD","--markdown"), (err) =>
+    err.stdout.includes("Invalid pairs are excluded") && !err.stdout.includes("Median paired difference"));
   assert.throws(() => action(), /Outside limits/);
   assert.equal(readFileSync(output, "utf8"), reported);
   writeFileSync(file("old.mjs"), readFileSync(file("evaluate.mjs"), "utf8") + "\n");
@@ -740,6 +774,7 @@ try {
   assert.equal(mixed.status, 0, mixed.stderr);
   assert.match(mixed.stderr, /Review regressions in loss, coverage/);
   assert.equal(JSON.parse(mixed.stdout).counts.improved, 3);
+  assert.match(cli("compare","--base","HEAD","--markdown"), /Regressed criteria in pair 1.*loss.*coverage/);
   assert.deepEqual(JSON.parse(mixed.stdout).regressedCriteria,
     [1,2,3].map(pair => ({ pair, names: ["loss","coverage"] })));
   symlinkSync("solution.txt", file("link.txt"));
