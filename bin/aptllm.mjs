@@ -784,9 +784,8 @@ function repositorySetup(root, dryRun) {
     const path = join(folder(name), "aptllm.json");
     return inspectChallenge(root, existing(root, path)).config;
   });
-  if (specs.some(spec => spec.sharedList)) throw Error("Shared inputs require a compatible Action pin. Keep the existing workflow and review the pin before reporting.");
   const workflow = ".github/workflows/aptllm-report.yml";
-  const pin = "d26fb42edaaa91daf60602acaddd90d11fdd42c1";
+  const pin = "f0c04a3e76b98eee9b43be8e35eddd4bb6e823ae";
   const lines = [
     "name: AptLLM repository measurements",
     "on:",
@@ -939,7 +938,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
-  if (!manifestOnly && config.sharedList) throw Error("Shared inputs require --manifest-only and a compatible Action pin");
+  if (!manifestOnly && config.sharedList) throw Error("Use setup --all for shared inputs or --manifest-only to skip workflow generation");
   if (!manifestOnly && !Array.isArray(config.evaluate)) throw Error("Execution profiles require --manifest-only");
   if (!manifestOnly) {
     const workflow = ".github/workflows/aptllm-report.yml";

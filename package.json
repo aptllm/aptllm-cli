@@ -1,6 +1,6 @@
 {
   "name": "@aptllm/cli",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Discover, configure and measure repository benchmarks",
   "private": true,
   "license": "MIT OR Apache-2.0",
