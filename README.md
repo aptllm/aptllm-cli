@@ -119,7 +119,20 @@ Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for 
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
-Both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
+By default both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
+
+### Measure a signature change with two adapters
+
+Development version only. When one evaluator cannot call both signatures, review both adapters locally. Run `aptllm compare --help` to check support for `--base-evaluator`. The released 0.8.0 CLI uses a single evaluator.
+
+Use `--base-evaluator INPUT=PATH` to replace one declared fixed input for the base measurement. INPUT is its staged path. PATH is a trusted file relative to the repository root in your working tree. The CLI reads only the editable solution files from the Git revision. Both sides keep the current command, remaining inputs, scoring rules and limits. Preview first.
+
+```sh
+aptllm --challenge NAME compare --base HEAD --base-evaluator bench.rs=old-bench.rs --dry-run
+aptllm --challenge NAME compare --base HEAD --base-evaluator bench.rs=old-bench.rs --repeat 3 --progress
+```
+
+The local JSON marks these measurements as `paired-independent`, with `baseBenchmark`, `workingBenchmark` and the adapter digest. `identical` describes only editable files. `changedInputs` compares the working contract to Git. Report both fingerprints and any conversion costs separately. Different evaluators can change the work measured, so the CLI omits deltas and verdicts and rejects `--cases`. Failed guards still fail the command. For a comparable score, use a common evaluator.
 
 In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regressions under `regressedCriteria`. Each entry includes a one-based pair number and the metric names to review, including zero-weight metrics. Check these tradeoffs before accepting an overall gain. Invalid pairs still fail the command.
 
@@ -267,7 +280,7 @@ In CLI 0.7.0 and later, an optional root `aptllm.project.json` can recommend a s
 }
 ```
 
-`aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
+`aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. In the development version, if multiple named benchmarks have no starter or root default, `aptllm guide` lists their individual guide commands. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
 
 Run `aptllm check --group quick` or `aptllm baseline --group full` to select a group. Names must be distinct within each group. The file is limited to 32 KiB and cannot be a symlink. Guidance leaves fingerprints, `--all` validation, workflow coverage and publication settings unchanged.
 

@@ -471,6 +471,36 @@ try {
   assert.deepEqual(pair.changedInputs, ["challenges/quality/aptllm.json", "evaluate.mjs"]);
   for (const row of pair.pairs)
     assert.deepEqual(row, {base: {score: 5}, working: {score: 7}, delta: 2, verdict: "improved"});
+  {
+    const args = ["compare", "--base", "HEAD", "--base-evaluator"];
+    const override = "evaluate.mjs=old.mjs";
+    writeFileSync(file("old.mjs"), 'console.log(JSON.stringify({score:9}))');
+    const preview = JSON.parse(cli(...args, override, "--dry-run"));
+    assert.equal(preview.evaluatorMode, "paired-independent");
+    assert.equal(preview.workingBenchmark, pair.benchmark);
+    assert.notEqual(preview.baseBenchmark, pair.benchmark);
+    assert.equal(preview.baseEvaluator.sha256, createHash("sha256").update(readFileSync(file("old.mjs"))).digest("hex"));
+    const separate = JSON.parse(cli(...args, override, "--repeat", "2"));
+    assert.equal(separate.baseBenchmark, preview.baseBenchmark);
+    assert.equal(separate.workingBenchmark, preview.workingBenchmark);
+    assert(!("benchmark" in separate || "counts" in separate));
+    assert.deepEqual(separate.pairs, Array(2).fill({base:{score:9},working:{score:7}}));
+    assert.throws(() => cli(...args, override, "--cases"), /same evaluator/);
+    assert.throws(() => cli(...args, override, "--base-evaluator", override), /once/);
+    assert.throws(() => cli(...args, "solution.txt=old.mjs"), /declared fixed input/);
+    assert.throws(() => cli(...args, "evaluate.mjs=evaluate.mjs"), /Identical evaluator/);
+    for (const path of ["../old.mjs", ".GiT/config", "/tmp/file"])
+      assert.throws(() => cli(...args, "evaluate.mjs=" + path), /relative file paths/);
+    symlinkSync("old.mjs",file("alias.mjs"));
+    assert.throws(() => cli(...args, "evaluate.mjs=alias.mjs"), /Symlinks/);
+    rmSync(file("alias.mjs"));
+    writeFileSync(file("old.mjs"), "process.exit(1)");
+    assert.notEqual(JSON.parse(cli(...args, override, "--dry-run")).baseBenchmark, preview.baseBenchmark);
+    assert.throws(() => cli(...args, override), /Pair 1 base failed/);
+    writeFileSync(file("old.mjs"), Buffer.alloc(1048577));
+    assert.throws(() => cli(...args, override), /exceeds 1 MiB/);
+    rmSync(file("old.mjs"));
+  }
   assert.throws(() => cli("compare", "--base", "HEAD~1"), /Missing regular solution/);
   assert.throws(() => cli("compare", "--base", "HEAD", "--repeat", "0"), /repeat/);
   assert.throws(() => cli("compare", "--base", "unknown"), /Cannot resolve/);
@@ -680,6 +710,16 @@ try {
   });
   assert.throws(() => action(), /Outside limits/);
   assert.equal(readFileSync(output, "utf8"), reported);
+  writeFileSync(file("old.mjs"), readFileSync(file("evaluate.mjs"), "utf8") + "\n");
+  assert.throws(() => cli("compare", "--base", "HEAD", "--base-evaluator", "evaluate.mjs=old.mjs"), err => {
+    const report = JSON.parse(err.stdout);
+    assert.equal(report.evaluatorMode, "paired-independent");
+    assert.match(report.pairs[0].base.error, /Outside limits/);
+    assert.match(report.pairs[0].working.error, /Outside limits/);
+    assert(!("verdict" in report.pairs[0]));
+    return true;
+  });
+  rmSync(file("old.mjs"));
   const mixedSpec = {
     ...spec, seeds: undefined, direction: "max",
     criteria: [
@@ -760,6 +800,9 @@ try {
   assert.throws(() => cli(...scoped), /evaluate repeats quality/);
   const edited = generated.replaceAll('"second"', '"retired"');
   writeFileSync(workflow,edited);
+  const choices = cli("guide");
+  for (const name of ["quality", "second"])
+    assert.match(choices, new RegExp("aptllm --challenge " + name + " guide"));
   cli("--challenge","second","guide");
   assert.equal(readFileSync(file("AGENTS.md"), "utf8"), "Existing instructions");
   assert.equal(readFileSync(workflow,"utf8"), edited);
