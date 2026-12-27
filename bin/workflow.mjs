@@ -1,5 +1,17 @@
+// Preserve existing workflows unless the manifest requires the newer runtime.
+export const validationPin = "410d9290e43dbc1001480751a88b3b19eb4dacc4";
+export function needsValidationAction(spec) {
+  return Boolean(
+    spec.validate ||
+    spec.receiptSchema ||
+    spec.seeds ||
+    spec.status === "guard",
+  );
+}
 export function workflowContent(names, specs, manual = false) {
-  const pin = "d22c3b135b781fa012aa9900015612f72199c11a";
+  const pin = specs.some(needsValidationAction)
+    ? validationPin
+    : "d22c3b135b781fa012aa9900015612f72199c11a";
   const lines = [
     "name: AptLLM repository measurements",
     "on:",
@@ -25,7 +37,11 @@ export function workflowContent(names, specs, manual = false) {
     "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     "        with:",
     "          persist-credentials: false",
-    ...(specs.some((s) => (s.evaluate.command ?? s.evaluate)[0] === "bun")
+    ...(specs.some(
+      (s) =>
+        (s.evaluate.command ?? s.evaluate)[0] === "bun" ||
+        s.validate?.[0] === "bun",
+    )
       ? [
           "      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
           "        with:",

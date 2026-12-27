@@ -554,3 +554,27 @@ test("authoring, negative controls and benchmark identity are portable", (t) => 
     "passed",
   );
 });
+
+test("generated workflows require a validation-aware Action when tests are declared", (t) => {
+  const { cwd, spec, run } = stagedProject(t);
+  const legacy = workflowContent(
+    ["default"],
+    [{ evaluate: spec.evaluate }],
+    true,
+  );
+  const fresh = workflowContent(
+    ["default"],
+    [{ ...spec, validate: ["bun", "test.mjs"] }],
+    true,
+  );
+  const ref = (text) =>
+    text.match(/uses: aptllm\/aptllm-cli@([a-f0-9]{40})/)[1];
+  assert.notEqual(ref(legacy), ref(fresh));
+  assert.match(fresh, /oven-sh\/setup-bun/);
+  mkdirSync(join(cwd, ".github", "workflows"), { recursive: true });
+  const path = join(cwd, ".github", "workflows", "aptllm-report.yml");
+  writeFileSync(path, legacy);
+  assert.equal(run("check", "--all", "--require-workflow").status, 1);
+  writeFileSync(path, fresh);
+  assert.equal(run("check", "--all", "--require-workflow").status, 0);
+});

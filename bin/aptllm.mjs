@@ -13,7 +13,7 @@ import { z } from "./zod.mjs";
 import { runEvaluator, diagnostic } from "./supervise.mjs";
 import { reviewNote, summarize } from "./measurements.mjs";
 import { diffReview, reviewer } from "./review.mjs";
-import { workflowContent } from "./workflow.mjs";
+import { workflowContent, validationPin, needsValidationAction } from "./workflow.mjs";
 
 // evaluator
 var languages = new Map([
@@ -724,7 +724,7 @@ function proposedChallenge(root, name, positionals, values) {
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
 // start running on push until the workflow is reviewed again.
-function workflowCoverage(content, names, required = false) {
+function workflowCoverage(content, names, required = false, specs = []) {
   if (content?.startsWith("name: Report benchmark to AptLLM")) {
     const advice = "Legacy workflow. Preview aptllm setup --all --dry-run and review both jobs before replacing it.";
     if (required) throw Error(advice);
@@ -736,6 +736,11 @@ function workflowCoverage(content, names, required = false) {
     return;
   }
   const issues = [];
+  if (specs.some(needsValidationAction)) {
+    const refs = [...content.matchAll(/^\s*-?\s*uses:\s*aptllm\/aptllm-cli@([^\s]+)/gm)];
+    if (!refs.length || refs.some(m => m[1] !== validationPin))
+      issues.push("review the Action pin for test, receipt and seed support");
+  }
   // Inspect only the generated literal inputs. Never rewrite customized steps.
   for (const [job, key] of [["evaluate", "challenge"], ["report", "APTLLM_CHALLENGE"]]) {
     const lines = content.split(/\r?\n/);
@@ -772,7 +777,7 @@ function repositorySetup(root, dryRun) {
   const before = existing(root, workflow);
   const manual = workflowContent(names, specs, true);
   const content = before === manual ? manual : workflowContent(names, specs);
-  workflowCoverage(before, names);
+  workflowCoverage(before, names, false, specs);
   if (!dryRun && before !== undefined && before !== content)
     throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
   if (!dryRun && before === undefined) {
@@ -1877,19 +1882,20 @@ async function main() {
     if (!names.length) throw Error("No challenge manifests found");
     if (new Set(names).size !== names.length || names.some(name => !available.includes(name)))
       throw Error("Select existing challenge names once each. See aptllm list.");
+    const plans = names.map(name => ({ name, ...inspect(name) }));
     if (all && command === "check") {
       if (reporting && (new Set(reporting).size !== reporting.length ||
           reporting.some(name => !available.includes(name))))
         throw Error("Select existing reporting challenges once each. See aptllm list.");
       try {
-        workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), reporting ?? names, strictWorkflow);
+        workflowCoverage(existing(root, ".github/workflows/aptllm-report.yml"), reporting ?? names, strictWorkflow,
+          plans.filter(p => !reporting || reporting.includes(p.name)).map(p => p.spec));
       } catch (error) {
         if (strictWorkflow) throw error;
         console.error("Skipped workflow check:", error.message);
       }
     }
     if (reject.length) throw Error("--reject requires one challenge");
-    const plans = names.map(name => ({ name, ...inspect(name) }));
     if (validate && plans.some(p => !p.spec.validate))
       throw Error("All selected challenges must declare a validate command.");
     if (checkAll) {
