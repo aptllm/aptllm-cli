@@ -165,8 +165,15 @@ test(
 test("timeout stops the worker as well as its waiting parent", async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "aptllm-timeout-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const script =
-    "require('node:fs').writeFileSync('started','1');setTimeout(()=>require('node:fs').writeFileSync('late','1'),2500)";
+  // The OS may need time to stop a tree. Signal the worker only after
+  // runEvaluator settles so an in-flight stop cannot produce a false alarm.
+  const script = [
+    "const fs = require('node:fs')",
+    "fs.writeFileSync('started',String(process.pid))",
+    "const poll = setInterval(()=>{ if(fs.existsSync('after-cleanup')) { fs.writeFileSync('late','1'); process.exit(0) } }, 20)",
+    "setTimeout(()=>clearInterval(poll),15000)",
+  ].join(";");
+
   await assert.rejects(
     runEvaluator(
       process.execPath,
@@ -186,7 +193,12 @@ test("timeout stops the worker as well as its waiting parent", async (t) => {
     },
   );
   assert(existsSync(join(cwd, "started")));
-  await new Promise((done) => setTimeout(done, 2650));
+  writeFileSync(join(cwd, "after-cleanup"), "1");
+  if (process.platform === "win32") {
+    const pid = Number(readFileSync(join(cwd, "started"), "utf8"));
+    assert.throws(() => process.kill(pid, 0), {code:"ESRCH"});
+  }
+  await new Promise((done) => setTimeout(done, 1000));
   assert(!existsSync(join(cwd, "late")));
 });
 
