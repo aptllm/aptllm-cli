@@ -516,6 +516,19 @@ try {
     rmSync(file(shared));
     writeFileSync(manifest,original);
   }
+  writeFileSync(file("evaluate.mjs"), `import {readFileSync} from "node:fs";
+    if (Number(readFileSync("solution.txt")) === 7) {
+      console.error("error[E0308]: mismatched types");
+      process.exit(1);
+    }
+    console.log('{"score":5}');`);
+  assert.throws(() => cli("compare","--base","HEAD"), err => {
+    assert.equal(err.stdout,"");
+    assert.match(err.stderr,/Pair 1 working failed/);
+    assert.match(err.stderr,/error\[E0308\]/);
+    assert.match(err.stderr,/Both revisions use the working tree evaluator/);
+    return true;
+  });
   const failure = 'console.error("first cause\\n" + "🙂".repeat(500) + "\\nlast cause"); process.exit(1)';
   writeFileSync(file("evaluate.mjs"), failure);
   assert.equal(JSON.parse(cli("compare","--base","HEAD","--dry-run")).dryRun, true);

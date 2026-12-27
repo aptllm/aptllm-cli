@@ -107,6 +107,8 @@ Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for 
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
+Both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
+
 In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regressions under `regressedCriteria`. Each entry includes a one-based pair number and the metric names to review, including zero-weight metrics. Check these tradeoffs before accepting an overall gain. Invalid pairs still fail the command.
 
 ## Selecting checks and reviewing workflow changes

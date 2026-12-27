@@ -1654,7 +1654,10 @@ function compare(root, selected, args) {
         return outcome;
       } catch (error) {
         log("failed");
-        throw error;
+        const hint = /error\[E(?:0308|0061|0599)\]/.test(error.message)
+          ? "\nBoth revisions use the working tree evaluator. If a signature changed, check that it can call both versions. Use a separate, labeled benchmark for a compatibility adapter."
+          : "";
+        throw Error("Pair " + (i + 1) + " " + label + " failed. " + error.message + hint, { cause: error });
       }
     }
     const baseSide = () => side("base", original);
