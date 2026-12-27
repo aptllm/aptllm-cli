@@ -4,21 +4,21 @@
 
 Keep benchmark rules, tests and review decisions in your repository. You need Node.js 24+, npm and your evaluator's own toolchain. No AptLLM token or platform checkout is needed to measure a result.
 
-[Validate an existing challenge PR](REVIEW.md) from a clean checkout, including when an agent cannot write to the original repository.
+[Validate an existing challenge PR](https://github.com/aptllm/aptllm-cli/blob/main/REVIEW.md) from a clean checkout, including when an agent cannot write to the original repository.
 
 ## Challenge format
 
-Version 0.8.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.9.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.8.0
-curl -fsSLO "$release/aptllm-cli-0.8.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.9.0
+curl -fsSLO "$release/aptllm-cli-0.9.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.8.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.9.0.tgz
 aptllm --version
 ```
 
@@ -123,7 +123,7 @@ By default both sides of `compare` use the working tree evaluator. If a refactor
 
 ### Measure a signature change with two adapters
 
-Development version only. When one evaluator cannot call both signatures, review both adapters locally. Run `aptllm compare --help` to check support for `--base-evaluator`. The released 0.8.0 CLI uses a single evaluator.
+Available in CLI 0.9.0 and later. When one evaluator cannot call both signatures, review both adapters locally. Run `aptllm compare --help` to check support for `--base-evaluator`.
 
 Use `--base-evaluator INPUT=PATH` to replace one declared fixed input for the base measurement. INPUT is its staged path. PATH is a trusted file relative to the repository root in your working tree. The CLI reads only the editable solution files from the Git revision. Both sides keep the current command, remaining inputs, scoring rules and limits. Preview first.
 
@@ -196,7 +196,7 @@ aptllm --challenge NAME compare --base HEAD --repeat 3
 
 Use a local commit ID instead of HEAD to compare against an older solution at the same path. Omit `--challenge NAME` for a single challenge. The command reads Git blobs directly and measures the working files including unstaged edits. It leaves the index, refs and checkout alone. No results are uploaded by the CLI.
 
-Both sides use one snapshot of the **current** manifest and declared inputs. The base can predate the challenge. Review `changedInputs` before drawing conclusions. For independent PR review use a trusted evaluator and [review the change separately](REVIEW.md).
+Both sides use one snapshot of the **current** manifest and declared inputs. The base can predate the challenge. Review `changedInputs` before drawing conclusions. For independent PR review use a trusted evaluator and [review the change separately](https://github.com/aptllm/aptllm-cli/blob/main/REVIEW.md).
 
 Use `--progress` for pair numbers, sides and elapsed times on stderr while redirecting the JSON result to a file. Each pair runs twice, once per solution, alternating which goes first across pairs. The default is one pair and the maximum is 20. JSON includes the resolved commit, solution SHA-256 digests, benchmark fingerprint, scores and per-criterion outcomes. Delta is working minus base. A negative delta improves a minimized metric. A failed scoring limit produces JSON with an invalid pair and exit status 1. Evaluator errors stop the comparison. Repeats help expose noise and do not establish statistical significance.
 
@@ -280,7 +280,7 @@ In CLI 0.7.0 and later, an optional root `aptllm.project.json` can recommend a s
 }
 ```
 
-`aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. In the development version, if multiple named benchmarks have no starter or root default, `aptllm guide` lists their individual guide commands. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
+`aptllm scan .` shows the starter, its editable paths, evaluator arguments and a comparison preview command. `aptllm guide` uses the starter. An explicit `--challenge NAME` takes precedence. In CLI 0.9.0 and later, when multiple named benchmarks have no starter or root default, `aptllm guide` lists their individual guide commands. Both commands leave setup and evaluation to the contributor. Missing hints mean requirements are unknown.
 
 Run `aptllm check --group quick` or `aptllm baseline --group full` to select a group. Names must be distinct within each group. The file is limited to 32 KiB and cannot be a symlink. Guidance leaves fingerprints, `--all` validation, workflow coverage and publication settings unchanged.
 
