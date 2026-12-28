@@ -8,17 +8,17 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.10.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.10.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.10.0
-curl -fsSLO "$release/aptllm-cli-0.10.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.10.1
+curl -fsSLO "$release/aptllm-cli-0.10.1.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.10.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.10.1.tgz
 aptllm --version
 ```
 
@@ -119,7 +119,7 @@ Run `aptllm --challenges-dir .strategy --challenge local-bench check` to read `.
 
 ## Give an agent a local task
 
-Run `aptllm --challenge NAME guide` to print a copyable prompt and commands for a configured challenge. This works with custom CI and manifest-only setup. It leaves your repository, workflows and agent instructions untouched. Maintainers can add a line to their existing contributor guide such as “Run `aptllm --challenge NAME guide` from the repository root before measuring a change.”
+Run `aptllm --challenge NAME guide` to see the manifest, editable files, scoring direction and local commands for a configured challenge. Start with the static file check. Review the test and evaluator before running project code. Record a baseline before editing. The guide also includes a copyable agent request. It works with custom CI and manifest-only setup and leaves your repository, workflows and agent instructions untouched.
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 

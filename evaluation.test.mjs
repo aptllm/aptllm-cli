@@ -362,6 +362,33 @@ test("mutation controls require explicit rejection, catch survivors and ignore c
   assert.match(run("check", "--reject", "wrong").stderr, /validation failed/i);
 });
 
+test("first guide shows editable paths and safe first steps before any code runs", (t) => {
+  const { cwd, spec, write, save, run } = stagedProject(t);
+  write("other file.txt", "unchanged");
+  spec.evaluate = { command: ["node", "score.mjs"], editable: ["other file.txt"] };
+  spec.validate = ["not-installed", "private-argument"];
+  save();
+  const guide = run("guide");
+  assert.equal(guide.status, 0);
+  assert.match(guide.stdout, /Edit only `cost\.txt` and `other file\.txt`/);
+  assert.match(guide.stdout, /Lower scores are better/);
+  const check = guide.stdout.indexOf("aptllm --challenge default check`");
+  const gate = guide.stdout.indexOf("aptllm --challenge default check --validate");
+  const baseline = guide.stdout.indexOf("aptllm --challenge default baseline");
+  assert(check > 0 && check < gate && gate < baseline);
+  assert.doesNotMatch(guide.stdout, /private-argument/);
+  assert.equal(readFileSync(join(cwd, "other file.txt"), "utf8"), "unchanged");
+  spec.direction = "max";
+  spec.status = "guard";
+  delete spec.validate;
+  save();
+  const guard = run("guide");
+  assert.equal(guard.status, 0);
+  assert.match(guard.stdout, /Higher scores are better/);
+  assert.match(guard.stdout, /Regression guard/);
+  assert.doesNotMatch(guard.stdout, /check --validate/);
+});
+
 test("guard status changes guidance and comparisons without invalidating historical pins", (t) => {
   const { spec, save, write, run, ok } = stagedProject(t);
   const pin = ok("check").benchmark;
