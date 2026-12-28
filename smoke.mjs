@@ -397,6 +397,8 @@ try {
   writeFileSync(file("AGENTS.md"), "Existing instructions");
   const localHelp = cli("guide");
   assert.match(localHelp, /challenges\/quality\/aptllm.json/);
+  assert.match(localHelp, /Edit only `solution\.txt`/);
+  assert.match(localHelp, /aptllm --challenge quality baseline/);
   assert.match(localHelp, /aptllm --challenge quality compare --base HEAD --dry-run/);
   assert.match(localHelp, /Reject gains that break correctness/);
   assert.equal(readFileSync(file("AGENTS.md"), "utf8"), "Existing instructions");
@@ -405,7 +407,15 @@ try {
   assert.equal(JSON.parse(cli("check")).benchmark, trial.benchmark);
   cli(...setup);
   assert.match(cli(...setup), /Already configured/);
-  assert(readFileSync(file(".github/aptllm/quality.md"), "utf8").includes(localHelp.trim()));
+  const guideFile = file(".github/aptllm/quality.md");
+  const generatedGuide = readFileSync(guideFile, "utf8");
+  assert(generatedGuide.includes(localHelp.trim()));
+  const oldGuide = generatedGuide.replace(/\nReview `challenges\/quality\/aptllm\.json`\.[\s\S]*?\n\nStart with a failing test/, "\nStart with a failing test");
+  assert.notEqual(oldGuide, generatedGuide);
+  writeFileSync(guideFile, oldGuide);
+  assert.match(cli(...setup), /Already configured/);
+  assert.equal(readFileSync(guideFile, "utf8"), oldGuide);
+  writeFileSync(guideFile, generatedGuide);
   cli(...setup, "--mcp-origin", "https://app.example.org");
   assert.match(cli(...setup), /Already configured/);
   assert.equal(JSON.parse(cli("list"))[0].name, "quality");
