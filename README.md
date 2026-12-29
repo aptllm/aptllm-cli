@@ -6,6 +6,8 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 [Validate an existing challenge PR](https://github.com/aptllm/aptllm-cli/blob/main/REVIEW.md) from a clean checkout, including when an agent cannot write to the original repository.
 
+[Publish from GitHub](#publish-from-github) · [Keep measurements private](#optional-github-reporting)
+
 ## Challenge format
 
 Version 0.10.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
@@ -144,7 +146,9 @@ In CLI 0.6.1 and later, `compare` lists improved pairs with secondary regression
 
 Starting with CLI 0.10.0, repositories can keep the full local suite and choose up to 32 for hosted import. Commit a root `aptllm.hosted.json` containing an ordered JSON array of unique existing names, for example `["default","quality"]`. Use `default` only for a root manifest. Omit the file for the original import behavior. An invalid selection blocks import. **Confirm hosted support before connecting or pushing this file to a connected repository.** Older servers ignore the selection and may import every challenge or reject the entire suite. Local use requires no account.
 
-Use `aptllm check --hosted --validate` to require passing gates on the selection and `aptllm baseline --hosted` for trusted measurements. `check --all` still inspects all local manifests. `setup --all --dry-run` previews a workflow for the selected names. Reconcile existing workflows by hand and run `aptllm check --hosted --require-workflow` to check the selected manifests and both jobs. Generated steps with `hosted: "true"` recheck membership before execution. A stale step fails if its name or the whole selection is removed. Ordinary local baselines are independent of this list. Review every change to this file. Removing a name can remove its hosted listing after sync. Selection never grants public sharing or changes an installed workflow.
+Use `aptllm check --hosted --validate` to require passing gates on the selection and `aptllm baseline --hosted` for trusted measurements. `check --all` still inspects all local manifests. `setup --all --dry-run` previews a workflow for the selected names. Reconcile custom workflows by hand and run `aptllm check --hosted --require-workflow` to check the selected manifests and both jobs. Generated steps with `hosted: "true"` recheck membership before execution. A stale step fails if its name or the whole selection is removed. Ordinary local baselines are independent of this list. Review every change to this file. Removing a name can remove its hosted listing after sync. Selection never grants public sharing or changes an installed workflow.
+
+Hosted import has a repository-wide budget of 256 unique files and 8 MiB, including the selection, manifests, shared lists, fetched inputs and findings. Each fetched file must fit in 1 MiB. The setup preview and strict workflow checks in builds with `--public` estimate this budget locally, counting each path once. If the estimate fails, reduce the selection or input size. Confirm your committed revision contains the same files. GitHub must return a complete recursive tree. A local check cannot verify that condition, repository permissions or workspace approval.
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
 
@@ -170,6 +174,8 @@ If your workflow runs a reporter from your project checkout, use `aptllm setup -
 
 ## Optional GitHub reporting
 
+To make selected results public, first verify a private receipt, then follow [Publish from GitHub](#publish-from-github).
+
 Run these commands at the repository root with CLI 0.6.0 or newer. Keep your existing tests and workflows.
 
 ```sh
@@ -186,6 +192,50 @@ If there are no challenges yet, first run `aptllm --challenge quality setup solu
 3. Merge on the default branch. Before setting any variables, manually dispatch **AptLLM repository measurements** to test evaluation in GitHub Actions. Each challenge runs on the same hosted runner, so only include trusted code. The reporting job has a separate runner, checks out the pinned sender and uses GitHub identity. It never checks out your project.
 4. In [AptLLM](https://app.aptllm.com/), select only your repository in the GitHub App, then connect it and confirm the expected revision and challenges. Once the host accepts reporting, set the repository Actions variable `APTLLM_PLATFORM_ORIGIN` to the API origin, for example `https://api.aptllm.com`. No personal access token or AptLLM secret is required. Dispatch again to verify the first report. New workflows generated by `setup --all` also run on default-branch pushes once configured. Single-challenge setup keeps manual dispatch. Existing triggers stay under your control. If the revision is still syncing, refresh repository status and rerun on the current revision.
 5. Check the reported score and fingerprint in the workspace. Reporting does not publish workspace results. Workflow logs, job summaries and source in public GitHub repositories are public. Keep sensitive experiments in private environments.
+
+## Publish from GitHub
+
+**Keep local, report privately or publish selected results.** A successful check or a green workflow does not establish that a result is public.
+
+1. **Keep local.** Review the manifest, run `aptllm check --all` and measure a trusted baseline. A repository with a root manifest uses the name `default`. For a named manifest use its directory name. Run `aptllm --challenge NAME guide` for local contribution instructions.
+2. **Report privately.** Complete [optional GitHub reporting](#optional-github-reporting). Check that the imported commit and fingerprint match the default branch and that the workspace received the Actions run. You can stop here. Manual dispatch does not publish a result.
+3. **Approve a fingerprint.** As a workspace and repository admin, open the objective’s **Share CI results** preview for a public repository. Check the fields, confirm and enable sharing only for that benchmark. A changed fingerprint needs another approval.
+4. **Designate the reporting step.** Choose exactly which names to share. Keep unrelated steps private. A repository variable called `APTLLM_PUBLIC_CHALLENGE` by itself has no effect. The generated workflow must explicitly set that variable on each intended **Report NAME** step. Keep the sender and evaluator pinned to the same reviewed revision in separate jobs. Never put an identity grant in the evaluation job.
+5. **Verify outside your account.** On a matching default-branch push, compare the received run, attempt, commit and benchmark with `https://app.aptllm.com/projects/OWNER/REPO#reports` while signed out. [Open a repository report](https://app.aptllm.com/projects/aptllm/aptllm-runner#reports). Confirm that every unselected name stays private. The result is reported by the repository. Independent reproduction is a separate check.
+
+**Which attempts can appear?** Approval applies to matching designated push reports received after approval, including delayed reports and reruns of earlier pushes. Prior receipts stay private. PRs and manual dispatches never qualify. If the imported revision is behind, wait for sync and check the latest default branch. A stale or paused connection can temporarily hide results.
+
+**Stop sharing** with **Withdraw results** in the workspace. Then remove the marker from the workflow. Reapproval starts a new receipt window. Downloaded copies and cached images may remain.
+
+### Invite contributors
+
+Open the benchmark link from a live report to copy its README badge and contributor instructions when available. The badge follows the approved benchmark and shows the most recent visible score. After withdrawal, the origin stops serving the score. Cached images may persist.
+
+For a local invitation in a repository with several challenges, check for `--invite-only` in setup help. Preview `aptllm --challenge NAME setup --invite-only --dry-run` and remove the last flag to add its guide and badge to the README. This leaves your existing CI, manifests and sharing unchanged.
+
+### Preview the exact changes
+
+Check `aptllm setup --help`. If it lists `--public`, preview the change below for a named challenge called `search`. Single-challenge setup starts with manual dispatch. Review the added push trigger and runtime cost before enabling it.
+
+```sh
+aptllm setup --all --enable-push --public search --dry-run
+```
+
+Repeat `--public NAME` for **every** intended name. The list replaces the previous designations. Other hosted challenges still run privately. Review the diff, remove `--dry-run` to update a matching generated file, and review the resulting Git change. `--private` clears every marker while preserving the existing trigger. Neither operation changes workspace approval. The CLI leaves custom and older workflows untouched.
+
+For CLI 0.10.1 or a custom workflow, edit `.github/workflows/aptllm-report.yml` in your repository. In a manual generated file, add `push:` beside `workflow_dispatch:` only if you approve automatic measurement. Preserve the evaluation job’s default-branch guard. This is the first reporting step for `search` with the marker added. Keep the matching output indices for later steps.
+
+```yaml
+      - name: Report search
+        if: ${{ !cancelled() && needs.evaluate.outputs.result0 != '' && needs.evaluate.outputs.pin0 != '' }}
+        env:
+          APTLLM_PLATFORM_ORIGIN: ${{ vars.APTLLM_PLATFORM_ORIGIN }}
+          APTLLM_CHALLENGE: "search"
+          APTLLM_PUBLIC_CHALLENGE: "search"
+          APTLLM_BENCHMARK: ${{ needs.evaluate.outputs.pin0 }}
+          APTLLM_RESULT: ${{ needs.evaluate.outputs.result0 }}
+        run: node kit/aptllm-report.ts
+```
 
 ## Measure a change
 

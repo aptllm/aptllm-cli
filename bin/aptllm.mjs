@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync,
-  mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, unlinkSync,
+  mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, unlinkSync,
   writeFileSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +13,7 @@ import { z } from "./zod.mjs";
 import { runEvaluator, diagnostic } from "./supervise.mjs";
 import { reviewNote, summarize } from "./measurements.mjs";
 import { diffReview, reviewer } from "./review.mjs";
-import { workflowContent, validationPin, needsValidationAction } from "./workflow.mjs";
+import { workflowContent, validationPin, needsValidationAction, generatedWorkflow, workflowDiff } from "./workflow.mjs";
 
 // evaluator
 var languages = new Map([
@@ -562,7 +562,7 @@ var configSchema = z.object({
 });
 // setup
 var usage =
-  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
+  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
 function badge(name) {
   const label = name === "default" ? "Take the challenge" : "Improve " + name;
   const width = label.length * 8 + 96;
@@ -736,7 +736,13 @@ function workflowCoverage(content, names, required = false, specs = [], hosted =
     return;
   }
   const issues = [];
-  if (hosted || specs.some(needsValidationAction)) {
+  const marker = content.includes("APTLLM_PUBLIC_CHALLENGE");
+  if (marker) {
+    const generated = generatedWorkflow(content.replaceAll("\r\n", "\n"));
+    if (!generated?.designated.length || generated.manual)
+      issues.push("review public challenge markers and push trigger against the generated workflow");
+  }
+  if (hosted || marker || specs.some(needsValidationAction)) {
     const refs = [...content.matchAll(/^\s*-?\s*uses:\s*aptllm\/aptllm-cli@([^\s]+)/gm)];
     if (refs.length !== names.length || refs.some(m => m[1] !== validationPin))
       issues.push("review the Action pin and measurement steps");
@@ -783,7 +789,51 @@ function hostedSelection(root, available) {
     throw Error("Check aptllm.hosted.json. Use a regular file up to 32 KiB with a JSON array of 1 to 32 distinct existing names.");
   }
 }
-function repositorySetup(root, dryRun) {
+// Match discover()'s fetch budget for the current working tree. The host
+// still needs the committed files and a complete recursive GitHub tree.
+function checkCatalog(root, names, specs, selection) {
+  const seen = new Set();
+  let bytes = 0;
+  const advice = "Select fewer challenges in aptllm.hosted.json or reduce fixed inputs and findings.";
+  if (names.length > 32) throw Error("Hosted repositories support up to 32 challenges. " + advice);
+  function count(path) {
+    if (seen.has(path)) return;
+    checkPath(root, path);
+    const size = lstatSync(join(root, path)).size;
+    seen.add(path);
+    bytes += size;
+    if (size > 1048576 || seen.size > 256 || bytes > 8388608)
+      throw Error("Hosted catalog exceeds limits at " + path + " (" + size + "/1048576 bytes for this file, " +
+        seen.size + "/256 unique files, " + bytes + "/8388608 bytes total). " + advice);
+  }
+  if (selection) count("aptllm.hosted.json");
+  for (const [i, name] of names.entries()) {
+    const spec = specs[i];
+    count(posix.join(folder(name), "aptllm.json"));
+    if (spec.sharedList) count(spec.sharedList);
+    for (const input of spec.inputs) count(input);
+    if (spec.volunteer && !spec.criteria && spec.direction === "max") {
+      count(spec.solution);
+      if (spec.volunteer.confirmation) count(spec.volunteer.confirmation);
+    }
+    // Finding blobs count even when the host later discards their old pin.
+    const dir = "challenges/" + name + "/findings";
+    let current = root;
+    for (const part of dir.split("/")) {
+      current = join(current, part);
+      const entry = lstatSync(current, { throwIfNoEntry: false });
+      if (!entry?.isDirectory()) { current = undefined; break; }
+    }
+    if (!current) continue;
+    for (const file of readdirSync(current, { withFileTypes: true })) {
+      if (file.isFile() && /^[-a-f0-9]{36}\.json$/.test(file.name))
+        count(dir + "/" + file.name);
+    }
+  }
+  return "Hosted estimate: " + seen.size + "/256 unique files, " + bytes +
+    "/8388608 bytes. GitHub must return the complete committed tree.";
+}
+function repositorySetup(root, dryRun, options) {
   const available = challengeNames(root);
   const selection = hostedSelection(root, available);
   const names = selection ?? available;
@@ -794,24 +844,48 @@ function repositorySetup(root, dryRun) {
     return inspectChallenge(root, existing(root, path)).config;
   });
   const workflow = ".github/workflows/aptllm-report.yml";
+  const estimate = checkCatalog(root, names, specs, selection);
   const before = existing(root, workflow);
-  // Only carry forward the generator's unrestricted push trigger. A pin,
-  // challenge or runtime change must not widen a manual or custom schedule.
   const normalized = before?.replaceAll("\r\n", "\n");
-  const push = workflowContent(names, specs, false, !!selection);
-  const pushHeader = "name: AptLLM repository measurements\non:\n  push:\n  workflow_dispatch:\npermissions: {}\n";
-  const manual = normalized !== undefined && !normalized.startsWith(pushHeader);
-  const content = manual ? workflowContent(names, specs, true, !!selection) : push;
-  workflowCoverage(before, names, false, specs, !!selection);
-  if (!dryRun && normalized !== undefined && normalized !== content)
-    throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
+  const previous = generatedWorkflow(normalized);
+  const editing = !!(options.public || options.private || options["enable-push"]);
+  if (options.public && options.private)
+    throw Error("Choose either --public NAME for each designated challenge or --private.");
+  if (options.public && (new Set(options.public).size !== options.public.length ||
+      options.public.some(name => !names.includes(name))))
+    throw Error("Select each existing hosted challenge once with --public NAME. No wildcards.");
+  if (editing && before !== undefined && !previous)
+    throw Error("Preserving " + workflow + ". This workflow is customized or uses another release. Review the Publish from GitHub guide before reconciling it.");
+  const manual = !options["enable-push"] && (before !== undefined ? previous?.manual ?? true : !!(options.private || options.public));
+  const designated = options.private ? [] : options.public ??
+    (previous?.designated ?? []).filter(name => names.includes(name));
+  if (designated.length && manual)
+    throw Error("Manual dispatch cannot publish. Review setup --all --enable-push with your --public selections and --dry-run first.");
+  const content = workflowContent(names, specs, manual, !!selection, designated);
+  if (!editing) workflowCoverage(before, names, false, specs, !!selection);
+  const changing = normalized !== content;
+  if (!dryRun && before !== undefined && changing) {
+    if (!editing) throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
+    const target = join(root, workflow);
+    const temp = target + "." + randomUUID() + ".tmp";
+    const next = before.includes("\r\n") ? content.replaceAll("\n", "\r\n") : content;
+    writeFileSync(temp, next, { flag: "wx", mode: lstatSync(target).mode & 0o777 });
+    try {
+      if (existing(root, workflow) !== before) throw Error("Workflow changed during review.");
+      renameSync(temp, target);
+    } catch (error) {
+      unlinkSync(temp);
+      throw error;
+    }
+  }
   if (!dryRun && before === undefined) {
     mkdirSync(dirname(join(root, workflow)), { recursive: true });
     writeFileSync(join(root, workflow), content, { flag: "wx" });
   }
   return [
-    dryRun ? "Preview only" : before === undefined ? "Created " + workflow : "Already configured",
+    dryRun ? "Preview only" : before === undefined ? "Created " + workflow : changing ? "Updated " + workflow : "Already configured",
     "Challenges: " + names.join(", "),
+    estimate,
     ...(names.length < available.length ? ["Selected by aptllm.hosted.json. Remaining challenges stay local."] : []),
     ...(specs.some(s => s.evaluate.datasets) ? [
       "Prepare pinned datasets and set APTLLM_DATA_DIR in the evaluate job before measuring. The Action never downloads data.",
@@ -820,7 +894,11 @@ function repositorySetup(root, dryRun) {
     manual
       ? "Manual dispatch only. Set APTLLM_PLATFORM_ORIGIN after linking to enable reporting."
       : "Set the repository variable APTLLM_PLATFORM_ORIGIN after linking to enable default branch reporting.",
-    ...(dryRun ? ["Proposed " + workflow, content] : []),
+    designated.length
+      ? "Public designation: " + designated.join(", ") + ". Each benchmark still needs workspace approval and an eligible push report."
+      : "Private reporting only. A passing workflow does not publish a result.",
+    ...(options.private ? ["Withdraw previously shared results separately in your workspace."] : []),
+    ...(dryRun ? editing ? [workflowDiff(workflow, normalized, content)] : ["Proposed " + workflow, content] : []),
   ].join("\n");
 }
 function setupRepository(root, selected, args, cli = "aptllm") {
@@ -831,7 +909,11 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     options: {
       "dry-run": { type: "boolean" },
       all: { type: "boolean" },
+      public: { type: "string", multiple: true },
+      private: { type: "boolean" },
+      "enable-push": { type: "boolean" },
       "manifest-only": { type: "boolean" },
+      "invite-only": { type: "boolean" },
       "mcp-origin": { type: "string" },
       "no-badge": { type: "boolean" },
       title: { type: "string" },
@@ -843,13 +925,17 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       help: { type: "boolean" },
     },
   });
-  if (values.help) return usageText + "\nsetup --all respects aptllm.hosted.json when present.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
+  if (values.help) return usageText + "\nUse --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
   if (values.all) {
-    if (selected || positionals.length || Object.keys(values).some(k => !["all", "dry-run"].includes(k)))
+    if (selected || positionals.length || Object.keys(values).some(k => !["all", "dry-run", "enable-push", "public", "private"].includes(k)))
       throw Error(usageText);
-    return repositorySetup(root, values["dry-run"]);
+    return repositorySetup(root, values["dry-run"], values);
   }
+  if (values.public || values.private || values["enable-push"]) throw Error(usageText);
   const manifestOnly = values["manifest-only"];
+  const inviteOnly = values["invite-only"];
+  if (inviteOnly && (manifestOnly || values["no-badge"] || positionals.length))
+    throw Error("Use --invite-only with an existing challenge and no other setup outputs.");
   if (manifestOnly && values["mcp-origin"] !== undefined) throw Error(usageText);
   if (
     values["mcp-origin"] !== undefined &&
@@ -889,7 +975,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const { config, paths, pin, fixtures } = inspectChallenge(root, raw);
   stagingHints(root, config);
-  if (!manifestOnly) {
+  if (!manifestOnly && !inviteOnly) {
     const workflow = ".github/workflows/aptllm-report.yml";
     const previous = existing(root, workflow);
     const hosted = hostedSelection(root,[...new Set([...challengeNames(root),name])]);
@@ -987,11 +1073,21 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     const brief =
       "\n## Choose the next experiment\n\nBefore claiming an idea, call `aptllm_brief` with the workspace, project, challenge and benchmark from discovery. Compare the cited trials and check current claims. A follow-up is a suggestion to review. When the recommendation includes `claim`, you can use it with `aptllm_claim` after approval.\n\nIf your PR tests a repository idea, copy the recommendation’s `pullRequestMarker` onto its own line in the PR description, for example `AptLLM-Idea: <64-character idea ID>`. This optional declaration links the PR to the idea. A missing link does not mean nobody tried it.\n";
     const withGuide = (firstSteps) => base.replace("## Your first change",
-      () => localGuide(name, config, firstSteps) + "\n## Your first change");
+      () => localGuide(name, config, firstSteps, true) + "\n## Your first change");
     const guided = withGuide(true);
     // Recognize the exact guide generated by 0.10.0 without rewriting it.
     const previousGuide = withGuide(false);
+    const invitation = (firstSteps) => [
+      local.split("\n")[0], "", localGuide(name, config, firstSteps),
+      "## Open a pull request", "",
+      "Include the base revision, fingerprint, changed inputs, tests, paired measurements and one tradeoff. Follow the repository’s contribution guide. No AptLLM account is required.",
+      "",
+      "<details>", "<summary>Optional workspace tools for invited contributors</summary>",
+      participation + history + brief, "</details>", "",
+    ].join("\n");
     const variants = [
+      invitation(true) + publish,
+      invitation(false) + publish,
       guided + history + brief + publish,
       previousGuide + history + brief + publish,
       base + history + brief + publish,
@@ -999,6 +1095,8 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       base + publish + history + brief,
     ];
     const known = [
+      invitation(true),
+      invitation(false),
       guided + history + brief,
       previousGuide + history + brief,
       local,
@@ -1078,9 +1176,10 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       ...fixtures.map(([path, bytes]) => "  " + bytes.length + " bytes  " + path),
     ] : []),
     "Benchmark " + pin,
-    "Review " + manifest + (manifestOnly ? "" : " and the workflow") + ". No evaluator was run.",
+    "Review " + manifest + (manifestOnly ? "" : inviteOnly ? " and the local guide" : " and the workflow") + ". No evaluator was run.",
     "Local check: " + cli + " --challenge " + name + " baseline",
-    ...(manifestOnly ? [] : ["For reporting, link the repository and set the APTLLM_PLATFORM_ORIGIN Actions variable after a successful manual run.",
+    ...(manifestOnly || inviteOnly ? [] : ["Private reporting only. For public CI, review aptllm setup --all --enable-push --public " + name + " --dry-run and approve the benchmark in your workspace.",
+    "For reporting, link the repository and set the APTLLM_PLATFORM_ORIGIN Actions variable after a successful manual run.",
     "After merging, dispatch AptLLM repository measurements for " +
       name +
       "."]),
@@ -1408,13 +1507,14 @@ function orientation(root, name, project) {
     readiness: "Runtime and data availability unchecked",
   };
 }
-function localGuide(name, spec, firstSteps = true) {
+function localGuide(name, spec, firstSteps = true, legacy = false) {
   const command = "aptllm --challenge " + name;
   const manifest = posix.join(folder(name), "aptllm.json");
   const files = new Intl.ListFormat("en").format(editableFiles(spec).map(file => "`" + file + "`"));
   return [
     spec.status === "guard" ? "## Regression guard · preserve behavior and cost" : "## Compare a local edit · open target",
     "",
+    ...(!legacy ? ["[Install the CLI](https://github.com/aptllm/aptllm-cli#install) with Node.js 24 or later. Review the project’s prerequisites.", ""] : []),
     ...(firstSteps ? [
       "Review `" + manifest + "`. " + (spec.direction === "min" ? "Lower" : "Higher") + " scores are better.",
       "Edit only " + files + ". Keep the evaluator and fixed inputs unchanged.",
@@ -1428,7 +1528,9 @@ function localGuide(name, spec, firstSteps = true) {
       ? "Protect this floor. Investigate regressions and avoid chasing smaller proxy scores."
       : "Start with a failing test on a real production caller. Make the smallest change that passes, then refactor.",
     "Check edge cases, properties, N vs 2N work and the supported toolchain on a minimal PATH. Run the owning package tests.",
-    "Trace calls beyond the probe. Avoid dead wrappers, IR outlining with #[inline(never)] or #[cold], oversized lookup tables and custom parsers or sorts for tiny allocation gains.",
+    !legacy && !editableFiles(spec).some(path => path.endsWith(".rs"))
+      ? "Trace calls beyond the benchmark. Reject unused shortcuts or changes that trade correctness for the measured score."
+      : "Trace calls beyond the probe. Avoid dead wrappers, IR outlining with #[inline(never)] or #[cold], oversized lookup tables and custom parsers or sorts for tiny allocation gains.",
     ...(!spec.validate ? ["No validation command is declared. Establish correctness independently before interpreting any score."]
       : firstSteps ? [] : ["After reviewing the test command, run " + command + " check --validate."]),
     "Authors should prove tests reject both a semantic error and a proxy shortcut with check --reject FILE.",
@@ -1440,10 +1542,11 @@ function localGuide(name, spec, firstSteps = true) {
     "> Read the contributor instructions and `" + posix.join(folder(name), "aptllm.json").replaceAll("\\", "/") +
       "`. Explain the objective, editable files, fixed inputs and correctness checks. Inspect the working tree and preserve existing edits. Respect guard status. Reproduce the problem with a failing test on the shipping path. Within my permissions, run the project tests and compare against the agreed base. Reject gains that break correctness. Report the base revision, solution hashes, benchmark fingerprint, changed inputs, scores, regressions and limitations. Leave the change local for review.",
     "",
-    "Check the manifest first. After editing, preview the comparison. Existing unstaged edits count too.",
+    legacy ? "Check the manifest first. After editing, preview the comparison. Existing unstaged edits count too."
+      : "After editing, preview the comparison. Existing unstaged edits count too.",
     "",
     "```sh",
-    command + " check",
+    ...(legacy ? [command + " check"] : []),
     command + " compare --base HEAD --dry-run",
     "```",
     "",
@@ -1940,6 +2043,11 @@ async function main() {
       throw Error("Select existing challenge names once each. See aptllm list.");
     const plans = names.map(name => ({ name, ...inspect(name) }));
     if (checkAll || checkHosted) {
+      if (checkHosted || strictWorkflow) {
+        const byName = new Map(plans.map(plan => [plan.name, plan.spec]));
+        const hostedNames = selection ?? names;
+        console.error(checkCatalog(root, hostedNames, hostedNames.map(name => byName.get(name)), selection));
+      }
       if (reporting && (new Set(reporting).size !== reporting.length ||
           reporting.some(name => !(selection ?? available).includes(name))))
         throw Error("Select existing reporting challenges once each. See aptllm list.");
