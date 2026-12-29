@@ -732,7 +732,9 @@ function workflowCoverage(content, names, required = false, specs = [], hosted =
     return;
   }
   if (!content?.startsWith("name: AptLLM repository measurements")) {
-    if (required) throw Error("Expected a generated AptLLM repository workflow");
+    if (required) throw Error(content === undefined
+      ? "No .github/workflows/aptllm-report.yml found. Preview aptllm setup --all --dry-run."
+      : "--require-workflow checks generated workflows only. Review custom reporting steps, permissions and pinned revisions manually. See Publish from GitHub in the CLI README.");
     return;
   }
   const issues = [];
@@ -2011,6 +2013,8 @@ async function main() {
   const checkAll = command === "check" && !selected && args.includes("--all");
   const checkHosted = command === "check" && !selected && args.includes("--hosted");
   if (checkAll || checkHosted) {
+    if (checkAll && checkHosted)
+      throw Error("Choose either --all for every local challenge or --hosted for the selection in aptllm.hosted.json.");
     const scopeFlag = checkAll ? "--all" : "--hosted";
     const { values } = parseArgs({
       args: args.filter((_,i) => i !== args.indexOf(scopeFlag)),
@@ -2043,10 +2047,14 @@ async function main() {
       throw Error("Select existing challenge names once each. See aptllm list.");
     const plans = names.map(name => ({ name, ...inspect(name) }));
     if (checkAll || checkHosted) {
-      if (checkHosted || strictWorkflow) {
-        const byName = new Map(plans.map(plan => [plan.name, plan.spec]));
-        const hostedNames = selection ?? names;
-        console.error(checkCatalog(root, hostedNames, hostedNames.map(name => byName.get(name)), selection));
+      const byName = new Map(plans.map(plan => [plan.name, plan.spec]));
+      const hostedNames = selection ?? names;
+      try {
+        const estimate = checkCatalog(root, hostedNames, hostedNames.map(name => byName.get(name)), selection);
+        if (checkHosted || strictWorkflow) console.error(estimate);
+      } catch (error) {
+        if (checkHosted || strictWorkflow) throw error;
+        console.error("Hosted import warning:", error.message);
       }
       if (reporting && (new Set(reporting).size !== reporting.length ||
           reporting.some(name => !(selection ?? available).includes(name))))

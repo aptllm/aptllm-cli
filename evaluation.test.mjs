@@ -793,6 +793,10 @@ test("catalog estimates deduplicate shared paths, count findings and respect exa
   const path = ".github/workflows/aptllm-report.yml";
   mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
   write(path, workflowContent(["default", "second"], [spec,spec], false, true));
+  const local = run("check", "--all");
+  assert.equal(local.status, 0, local.stderr);
+  assert.equal(JSON.parse(local.stdout).length, 2);
+  assert.match(local.stderr, /Hosted import warning.*8388608/);
   for (const result of [check(), run("setup", "--all", "--dry-run")]) {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /other-shared4.*8388608.*aptllm.hosted.json/);
@@ -866,4 +870,22 @@ test("a multi-challenge maintainer can add an offline invitation without replaci
   assert.match(readFileSync(join(cwd,".github/aptllm/second.md"),"utf8"),/--challenge second baseline/);
   for (const flags of [["--no-badge"],["--manifest-only"],["--all"]])
     assert.equal(invite(...flags).status,1);
+});
+
+test("custom reporters get a manual review path without treating local checks as publishing proof", (t) => {
+  const { run, cwd, write } = stagedProject(t);
+  const path = ".github/workflows/aptllm-report.yml";
+  const check = (...args) => run("check", "--all", ...args);
+  assert.match(check("--hosted").stderr, /Choose either --all.*--hosted/);
+  assert.match(check("--require-workflow").stderr, /No .*aptllm-report.yml.*setup --all --dry-run/);
+  mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  const custom = "name: Custom measurements\non: workflow_dispatch\n";
+  write(path, custom);
+  const strict = check("--require-workflow");
+  assert.equal(strict.status, 1);
+  assert.match(strict.stderr, /generated workflows only.*custom.*manually/i);
+  const local = check();
+  assert.equal(local.status, 0);
+  assert.equal(JSON.parse(local.stdout).length, 1);
+  assert.equal(readFileSync(join(cwd, path), "utf8"), custom);
 });
