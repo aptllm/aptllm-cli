@@ -827,7 +827,7 @@ test("catalog estimates deduplicate shared paths, count findings and respect exa
 });
 
 test("the public guide uses the generator's separate reporting step verbatim", () => {
-  const docs = readFileSync(new URL("./README.md", import.meta.url), "utf8");
+  const docs = readFileSync(new URL("./README.md", import.meta.url), "utf8").replaceAll("\r\n", "\n");
   const guide = docs.split("## Publish from GitHub\n")[1].split("\n## ")[0];
   const block = guide.match(/```yaml\n([\s\S]*?)```/)[1];
   const workflow = workflowContent(["search"], [{ evaluate: ["node"] }], false, false, ["search"]);
