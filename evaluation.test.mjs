@@ -889,3 +889,17 @@ test("custom reporters get a manual review path without treating local checks as
   assert.equal(JSON.parse(local.stdout).length, 1);
   assert.equal(readFileSync(join(cwd, path), "utf8"), custom);
 });
+
+test("guides send contributors to actual validation gates and keep regression tests in review", t => {
+  const { run, write, spec } = stagedProject(t);
+  const guide = () => run("--challenge", "default", "guide");
+  assert.match(guide().stdout, /aptllm --challenge default check --validate --reject FILE/);
+  const plain = { ...spec };
+  delete plain.validate;
+  write("aptllm.json", JSON.stringify(plain));
+  const local = guide();
+  assert.equal(local.status, 0, local.stderr);
+  assert.doesNotMatch(local.stdout, /--reject|--validate/);
+  assert.match(local.stdout, /No validation command is declared/);
+  assert.match(local.stdout, /regression tests.*pull request/i);
+});

@@ -1519,7 +1519,7 @@ function localGuide(name, spec, firstSteps = true, legacy = false) {
     ...(!legacy ? ["[Install the CLI](https://github.com/aptllm/aptllm-cli#install) with Node.js 24 or later. Review the project’s prerequisites.", ""] : []),
     ...(firstSteps ? [
       "Review `" + manifest + "`. " + (spec.direction === "min" ? "Lower" : "Higher") + " scores are better.",
-      "Edit only " + files + ". Keep the evaluator and fixed inputs unchanged.",
+      "Edit only " + files + (legacy ? "." : " for the measured change.") + " Keep the evaluator and fixed inputs unchanged.",
       "",
       "Run `" + command + " check` from the repository root to inspect files without running project code.",
       ...(spec.validate ? ["Review and trust the test command before running `" + command + " check --validate`."] : []),
@@ -1535,7 +1535,12 @@ function localGuide(name, spec, firstSteps = true, legacy = false) {
       : "Trace calls beyond the probe. Avoid dead wrappers, IR outlining with #[inline(never)] or #[cold], oversized lookup tables and custom parsers or sorts for tiny allocation gains.",
     ...(!spec.validate ? ["No validation command is declared. Establish correctness independently before interpreting any score."]
       : firstSteps ? [] : ["After reviewing the test command, run " + command + " check --validate."]),
-    "Authors should prove tests reject both a semantic error and a proxy shortcut with check --reject FILE.",
+    ...(legacy ? ["Authors should prove tests reject both a semantic error and a proxy shortcut with check --reject FILE."] : [
+      spec.validate
+        ? "Maintainers can use `" + command + " check --validate --reject FILE` for each known bad solution. Test both a semantic error and a proxy shortcut."
+        : "Use the project’s own tests to catch incorrect behavior and shortcuts that only improve the benchmark.",
+      "Include regression tests in the pull request. Files outside scoring scope need manual review and can prevent automatic scoring.",
+    ]),
     "",
     "From the repository root, use the CLI with a trusted checkout. No account or upload is required.",
     "",
