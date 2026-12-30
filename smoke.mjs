@@ -263,7 +263,7 @@ try {
     assert.deepEqual(readFileSync(join(cacheDir,sha)),corpus);
     const preview = profiled("setup","--all","--dry-run");
     assert.match(preview,/Prepare pinned datasets/);
-    assert.match(preview,/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758/);
+    assert.match(preview,/aptllm-cli@702e478ecb94dbe5c007c91efce08ef37ce7edd9/);
     run("git",["add","aptllm.json",evaluate.editable[0]],{},project);
     run("git",["-c","user.name=Fixture","-c","user.email=test@example.org",
       "-c","commit.gpgsign=false","commit","-qm","Base"],{},project);
@@ -428,6 +428,17 @@ try {
   assert(!existsSync(file(".github/aptllm-evaluate.mjs")));
   assert.match(cli("setup","--all"), /Already configured/);
   cli("check","--require-workflow","--all");
+  // Exercise the installed executable on a simple private, manual workflow.
+  const singlePath = file(".github/workflows/aptllm-report.yml");
+  const mismatched = singleWorkflow.replace(
+    /          ref: [a-f0-9]{40}/,
+    "          ref: ca9716804ee95aee530bd07b0fd48a69beecb89f",
+  );
+  assert.notEqual(mismatched, singleWorkflow);
+  writeFileSync(singlePath, mismatched);
+  assert.throws(() => cli("check", "--all", "--require-workflow"), /reporter pin/);
+  writeFileSync(singlePath, singleWorkflow);
+  cli("check", "--all", "--require-workflow");
   assert.deepEqual(JSON.parse(cli("check","--challenge=quality")), JSON.parse(cli("check")));
   assert.throws(() => cli("--challenge","quality","check","--challenge","quality"),/once/);
   const discovered = JSON.parse(cli("scan", ".")).challenges;
@@ -625,8 +636,8 @@ try {
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality", GITHUB_OUTPUT:resultPath});
     assert.equal(readFileSync(resultPath,"utf8"),reported);
     const preview = cli("setup","--all","--dry-run");
-    assert.match(preview,/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758/);
-    assert.match(preview,/ref: cc618ebb5e8263656eace9076e7e0b882a9be758/);
+    assert.match(preview,/aptllm-cli@702e478ecb94dbe5c007c91efce08ef37ce7edd9/);
+    assert.match(preview,/ref: 702e478ecb94dbe5c007c91efce08ef37ce7edd9/);
     assert.deepEqual(JSON.parse(readFileSync(manifest)).inputs,{shared,extra:[]});
     declare(["bench.go"]);
     assert.deepEqual(JSON.parse(cli("check")).inputs,["bench.go",...flat.inputs]);
@@ -662,8 +673,8 @@ try {
     assert.equal(paired.pairs[0].working.score,70);
     assert.equal(paired.pairs[0].delta,20);
     const nativeWorkflow = cli("setup","--all","--dry-run");
-    assert.match(nativeWorkflow,/aptllm-cli@cc618ebb5e8263656eace9076e7e0b882a9be758/);
-    assert.match(nativeWorkflow,/ref: cc618ebb5e8263656eace9076e7e0b882a9be758/);
+    assert.match(nativeWorkflow,/aptllm-cli@702e478ecb94dbe5c007c91efce08ef37ce7edd9/);
+    assert.match(nativeWorkflow,/ref: 702e478ecb94dbe5c007c91efce08ef37ce7edd9/);
     const nativeOutput = file("native-output");
     run(process.execPath,[join(pkg,"action.mjs")], {INPUT_CHALLENGE:"quality",GITHUB_OUTPUT:nativeOutput});
     assert.equal(readFileSync(nativeOutput,"utf8"),
