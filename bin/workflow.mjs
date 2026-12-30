@@ -8,7 +8,7 @@ export function needsValidationAction(spec) {
     spec.status === "guard",
   );
 }
-export function workflowContent(names, specs, manual = false, hosted = false) {
+export function workflowContent(names, specs, manual = false, hosted = false, designated = []) {
   const pin = validationPin;
   const lines = [
     "name: AptLLM repository measurements",
@@ -85,10 +85,48 @@ export function workflowContent(names, specs, manual = false, hosted = false) {
       "        env:",
       "          APTLLM_PLATFORM_ORIGIN: ${{ vars.APTLLM_PLATFORM_ORIGIN }}",
       "          APTLLM_CHALLENGE: " + JSON.stringify(name),
+      ...(designated.includes(name)
+        ? ["          APTLLM_PUBLIC_CHALLENGE: " + JSON.stringify(name)]
+        : []),
       "          APTLLM_BENCHMARK: ${{ needs.evaluate.outputs.pin" + i + " }}",
       "          APTLLM_RESULT: ${{ needs.evaluate.outputs.result" + i + " }}",
       "        run: node kit/aptllm-report.ts",
     ]),
   ];
   return lines.join("\n") + "\n";
+}
+
+// Only accept byte-for-byte output from this generator (apart from CRLF).
+// Extracting names alone must never authorize a rewrite of a custom workflow.
+export function generatedWorkflow(text) {
+  if (!text) return;
+  const names = [...text.matchAll(/^          challenge: "([a-z0-9][a-z0-9-]{0,47})"$/gm)].map(m => m[1]);
+  if (!names.length || names.length > 32 || names.length !== new Set(names).size) return;
+  const designated = [...text.matchAll(/^          APTLLM_PUBLIC_CHALLENGE: "([a-z0-9][a-z0-9-]{0,47})"$/gm)].map(m => m[1]);
+  const manual = !text.includes("\n  push:\n");
+  const hosted = text.includes('\n          hosted: "true"\n');
+  const runtime = text.includes("uses: oven-sh/setup-bun@") ? "bun" : "node";
+  if (text === workflowContent(names, [{ evaluate: [runtime] }], manual, hosted, designated))
+    return { names, designated, manual, hosted };
+}
+
+// One unified hunk, without shelling out to Git or reading the user's config.
+export function workflowDiff(path, original, content) {
+  if (original === content) return "No workflow changes.";
+  const a = original ? original.trimEnd().split("\n") : [];
+  const b = content.trimEnd().split("\n");
+  let first = 0, suffix = 0;
+  while (first < a.length && a[first] === b[first]) first++;
+  while (suffix < Math.min(a.length, b.length) - first &&
+      a.at(-1 - suffix) === b.at(-1 - suffix)) suffix++;
+  const start = Math.max(0, first - 3), trim = Math.max(0, suffix - 3);
+  return [
+    original ? "--- a/" + path : "--- /dev/null", "+++ b/" + path,
+    "@@ -" + (a.length ? start + 1 : 0) + "," + (a.length - trim - start) +
+      " +" + (start + 1) + "," + (b.length - trim - start) + " @@",
+    ...a.slice(start, first).map(line => " " + line),
+    ...a.slice(first, a.length - suffix).map(line => "-" + line),
+    ...b.slice(first, b.length - suffix).map(line => "+" + line),
+    ...b.slice(b.length - suffix, b.length - trim).map(line => " " + line),
+  ].join("\n");
 }

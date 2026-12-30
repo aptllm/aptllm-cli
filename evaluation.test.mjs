@@ -715,3 +715,191 @@ test("a repository can host a reviewed subset and still check its full suite", (
     assert.equal(run("setup", "--all", "--dry-run").status, 1);
   }
 });
+
+test("reporting is private until named, with a separate review for enabling pushes", (t) => {
+  const { run, cwd, spec, write } = stagedProject(t);
+  const path = ".github/workflows/aptllm-report.yml";
+  const read = () => readFileSync(join(cwd, path), "utf8");
+  const setup = (...args) => run("setup", "--all", ...args);
+  assert.equal(run("setup", "--no-badge").status, 0);
+  const manual = read();
+  assert.doesNotMatch(manual, /PUBLIC_CHALLENGE|  push:/);
+  assert.match(setup("--public", "default").stderr, /--enable-push/);
+  assert.equal(read(), manual);
+  const args = ["--enable-push", "--public", "default"];
+  const preview = setup(...args, "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /\+  push:/);
+  assert.match(preview.stdout, /\+          APTLLM_PUBLIC_CHALLENGE: "default"/);
+  assert.equal(read(), manual);
+  assert.equal(setup(...args).status, 0);
+  const published = read();
+  assert.equal(published, workflowContent(["default"], [spec], false, false, ["default"]));
+  assert.equal(setup().status, 0);
+  assert.equal(read(), published);
+  assert.equal(setup("--private").status, 0);
+  assert.doesNotMatch(read(), /PUBLIC_CHALLENGE/);
+  assert.match(read(), /  push:/);
+  write(path, published + "# custom\n");
+  assert.equal(setup("--private").status, 1);
+  assert.equal(read(), published + "# custom\n");
+});
+
+test("only explicitly reviewed names can be designated and new names stay private", (t) => {
+  const { run, cwd, spec, write } = stagedProject(t);
+  const setup = (...args) => run("setup", "--all", ...args);
+  const path = ".github/workflows/aptllm-report.yml";
+  const read = () => readFileSync(join(cwd, path), "utf8");
+  for (const name of ["second", "third"]) {
+    mkdirSync(join(cwd, "challenges", name), { recursive: true });
+    write("challenges/" + name + "/aptllm.json", JSON.stringify(spec));
+  }
+  write("aptllm.hosted.json", '["default","second"]');
+  assert.equal(setup("--public", "third").status, 1);
+  assert.equal(setup("--public", "*").status, 1);
+  assert.equal(setup("--public", "second", "--public", "second").status, 1);
+  assert.equal(setup("--public", "second", "--private").status, 1);
+  assert.equal(existsSync(join(cwd, path)), false);
+  assert.equal(setup().status, 0);
+  assert.doesNotMatch(read(), /PUBLIC_CHALLENGE/);
+  assert.equal(setup("--public", "second").status, 0);
+  const [evaluator, sender] = read().split("\n  report:");
+  assert.doesNotMatch(evaluator, /PUBLIC_CHALLENGE|id-token:/);
+  assert.match(sender, /APTLLM_CHALLENGE: "second"\n          APTLLM_PUBLIC_CHALLENGE: "second"/);
+  assert.equal(sender.match(/PUBLIC_CHALLENGE/g).length, 1);
+  assert.equal(run("check", "--hosted", "--require-workflow").status, 0);
+  write("aptllm.hosted.json", '["default","second","third"]');
+  assert.equal(setup().status, 1);
+  assert.equal(setup("--public", "default", "--public", "second").status, 0);
+  assert.equal(read().match(/PUBLIC_CHALLENGE/g).length, 2);
+  assert.doesNotMatch(read(), /PUBLIC_CHALLENGE: "third"/);
+  write(path, read().replace('PUBLIC_CHALLENGE: "second"', 'PUBLIC_CHALLENGE: "default"'));
+  assert.equal(run("check", "--hosted", "--require-workflow").status, 1);
+  assert.equal(setup("--private").status, 1);
+});
+
+test("catalog estimates deduplicate shared paths, count findings and respect exact import limits", (t) => {
+  const { run, cwd, spec, write } = stagedProject(t);
+  const shared = Array.from({ length: 5 }, (_, i) => "shared" + i);
+  const other = shared.map(name => "other-" + name);
+  for (const file of [...shared, ...other]) write(file, Buffer.alloc(900000));
+  mkdirSync(join(cwd, "challenges", "second"), { recursive: true });
+  const manifest = (inputs) => JSON.stringify({ ...spec, inputs: [...spec.inputs, ...inputs] });
+  write("aptllm.json", manifest(shared));
+  write("challenges/second/aptllm.json", manifest(other));
+  const select = (...names) => write("aptllm.hosted.json", JSON.stringify(names));
+  const check = () => run("check", "--hosted", "--require-workflow");
+  select("default", "second");
+  const path = ".github/workflows/aptllm-report.yml";
+  mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  write(path, workflowContent(["default", "second"], [spec,spec], false, true));
+  const local = run("check", "--all");
+  assert.equal(local.status, 0, local.stderr);
+  assert.equal(JSON.parse(local.stdout).length, 2);
+  assert.match(local.stderr, /Hosted import warning.*8388608/);
+  for (const result of [check(), run("setup", "--all", "--dry-run")]) {
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /other-shared4.*8388608.*aptllm.hosted.json/);
+  }
+  for (const name of ["default", "second"]) {
+    select(name);
+    assert.equal(run("check", "--hosted").status, 0);
+  }
+  select("default", "second");
+  write("challenges/second/aptllm.json", manifest(shared));
+  assert.equal(check().status, 0);
+  const findings = "challenges/default/findings/";
+  mkdirSync(join(cwd, findings), { recursive: true });
+  const finding = (i) => findings + String(i).padStart(36, "0") + ".json";
+  const files = ["aptllm.hosted.json", "aptllm.json", "challenges/second/aptllm.json", ...spec.inputs, ...shared];
+  const used = files.reduce((n, path) => n + readFileSync(join(cwd, path)).length, 0);
+  for (let i = 0; i < 3; i++) write(finding(i), "{}".padEnd(1048576));
+  const last = 8388608 - used - 3 * 1048576;
+  write(finding(3), "{}".padEnd(last));
+  assert.equal(check().status, 0);
+  write(finding(3), "{}".padEnd(last + 1));
+  assert.match(check().stderr, /8388609/);
+  write(finding(3), "{}");
+  for (let i = 4; i < 256 - files.length; i++) write(finding(i), "{}");
+  assert.equal(check().status, 0);
+  write(finding(256 - files.length), "{}");
+  assert.match(check().stderr, /257.*256/);
+});
+
+test("the public guide uses the generator's separate reporting step verbatim", () => {
+  const docs = readFileSync(new URL("./README.md", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const guide = docs.split("## Publish from GitHub\n")[1].split("\n## ")[0];
+  const block = guide.match(/```yaml\n([\s\S]*?)```/)[1];
+  const workflow = workflowContent(["search"], [{ evaluate: ["node"] }], false, false, ["search"]);
+  assert.equal(block, workflow.slice(workflow.indexOf("      - name: Report search")));
+  assert.match(guide, /delayed reports and reruns/);
+  assert.match(guide, /Withdraw results/);
+});
+
+test("the local invitation gives one baseline, language-specific advice and optional team access", t => {
+  const { cwd, run } = stagedProject(t);
+  const result = run("setup");
+  assert.equal(result.status, 0, result.stderr);
+  const text = readFileSync(join(cwd, ".github/aptllm/default.md"), "utf8");
+  assert.equal(text.match(/aptllm --challenge default baseline/g).length, 1);
+  assert.match(text, /aptllm-cli#install/);
+  assert.doesNotMatch(text, /inline\(never\)|#\[cold\]/);
+  assert.match(text, /<details>\s*<summary>Optional workspace/);
+  assert(text.indexOf("failing test") < text.indexOf("aptllm_discover"));
+  assert.equal(run("setup").status, 0);
+});
+
+test("a multi-challenge maintainer can add an offline invitation without replacing CI", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  mkdirSync(join(cwd,"challenges/second"),{recursive:true});
+  write("challenges/second/aptllm.json",JSON.stringify(spec));
+  const workflow = ".github/workflows/aptllm-report.yml";
+  assert.equal(run("setup","--all").status,0);
+  const current = readFileSync(join(cwd,workflow),"utf8") + "# custom\n";
+  write(workflow,current);
+  write("README.md","Existing\n");
+  const invite = (...flags) => run("--challenge","second","setup","--invite-only",...flags);
+  assert.equal(invite("--dry-run").status,0);
+  assert.equal(readFileSync(join(cwd,"README.md"),"utf8"),"Existing\n");
+  assert.equal(invite().status,0);
+  assert.equal(invite().status,0);
+  assert.equal(readFileSync(join(cwd,workflow),"utf8"),current);
+  const readme=readFileSync(join(cwd,"README.md"),"utf8");
+  assert.equal(readme.match(/second\.svg/g).length,1);
+  assert(!readme.includes("default"));
+  assert.match(readFileSync(join(cwd,".github/aptllm/second.md"),"utf8"),/--challenge second baseline/);
+  for (const flags of [["--no-badge"],["--manifest-only"],["--all"]])
+    assert.equal(invite(...flags).status,1);
+});
+
+test("custom reporters get a manual review path without treating local checks as publishing proof", (t) => {
+  const { run, cwd, write } = stagedProject(t);
+  const path = ".github/workflows/aptllm-report.yml";
+  const check = (...args) => run("check", "--all", ...args);
+  assert.match(check("--hosted").stderr, /Choose either --all.*--hosted/);
+  assert.match(check("--require-workflow").stderr, /No .*aptllm-report.yml.*setup --all --dry-run/);
+  mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  const custom = "name: Custom measurements\non: workflow_dispatch\n";
+  write(path, custom);
+  const strict = check("--require-workflow");
+  assert.equal(strict.status, 1);
+  assert.match(strict.stderr, /generated workflows only.*custom.*manually/i);
+  const local = check();
+  assert.equal(local.status, 0);
+  assert.equal(JSON.parse(local.stdout).length, 1);
+  assert.equal(readFileSync(join(cwd, path), "utf8"), custom);
+});
+
+test("guides send contributors to actual validation gates and keep regression tests in review", t => {
+  const { run, write, spec } = stagedProject(t);
+  const guide = () => run("--challenge", "default", "guide");
+  assert.match(guide().stdout, /aptllm --challenge default check --validate --reject FILE/);
+  const plain = { ...spec };
+  delete plain.validate;
+  write("aptllm.json", JSON.stringify(plain));
+  const local = guide();
+  assert.equal(local.status, 0, local.stderr);
+  assert.doesNotMatch(local.stdout, /--reject|--validate/);
+  assert.match(local.stdout, /No validation command is declared/);
+  assert.match(local.stdout, /regression tests.*pull request/i);
+});
