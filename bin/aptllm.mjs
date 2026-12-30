@@ -82,7 +82,8 @@ function stagingHints(root, spec) {
   for (const arg of [...command, ...(spec.validate ?? [])]) {
     if (arg.startsWith("/")) continue;
     const path = posix.join(spec.evaluate.cwd ?? ".", arg.replace(/^\.\//,""));
-    if (staged.has(path) || !/^[\w./ -]+\.(?:py|[cm]?[jt]s|sh|rb|rs|go|swift|c|cc|cpp|cxx|java)$/i.test(path)) continue;
+    if (staged.has(path) || !/^[\w./ -]+\.\w+$/.test(path)) continue;
+    if (!language(path.toLowerCase()) && !/\.cts$/i.test(path)) continue;
     try { checkPath(root,path); } catch { continue; }
     console.error("Local command file " + path + " is absent from inputs. Include it explicitly when staging.");
   }
@@ -2315,8 +2316,15 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
     child = await executeProfile(spec, env, candidate, fixtures);
     if (child.status !== 0) {
       const details = diagnostic(child.stderr);
-      const hint = /ENOENT|ModuleNotFoundError|No such file or directory|Errno 2/.test(details)
-        ? "\nCheck inputs for missing evaluator files and local dependencies. Only declared files are staged." : "";
+      // Bash starts successfully even when the generated build command is missing.
+      const missing = child.status === 127 &&
+        /^aptllm: (?:line \d+: )?(cc|c\+\+|rustc): command not found$/m.exec(details);
+      let hint = "";
+      if (missing) {
+        hint = "\nInstall " + missing[1] + " or add it to PATH locally and in the evaluation job.";
+      } else if (/ENOENT|ModuleNotFoundError|No such file or directory|Errno 2/.test(details)) {
+        hint = "\nCheck inputs for missing evaluator files and local dependencies. Only declared files are staged.";
+      }
       throw Error(details + hint);
     }
   } catch (error) {

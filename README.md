@@ -109,6 +109,24 @@ aptllm compare --base HEAD --repeat 2
 
 ## Review staged dependencies
 
+The evaluator's file extension selects the command. Your solution can use a different language. For a standalone evaluator, make the following tools available locally and in your workflow's evaluation job.
+
+| Evaluator | Command or compiler |
+| --- | --- |
+| Python `.py` | `python3` |
+| JavaScript `.js`, `.mjs`, `.cjs` | `node` |
+| TypeScript `.ts`, `.tsx`, `.mts` | `bun` |
+| Bash `.sh` | `bash` |
+| Ruby `.rb` | `ruby` |
+| Java `.java` | `java` with source-file launch support |
+| Swift `.swift` | `swift` |
+| Go `.go` | `go run` |
+| Rust `.rs` | Bash and `rustc` |
+| C `.c` | Bash and `cc` with C17 support |
+| C++ `.cc`, `.cxx`, `.cpp` | Bash and `c++` with C++17 support |
+
+For a package build, a test harness or another language, use `--command` and declare the files it needs. Pin your dependencies and provide the same tools on every machine. Keep setup steps in the evaluation job. Run `aptllm check` to review the configuration, then run `aptllm baseline` in a trusted checkout to exercise the actual tools. A successful static check can still leave a missing compiler or dependency.
+
 `try` and `setup` remove a leading `./` from positional file paths. Both generate the same title from the challenge name or use “Improve” and the solution path for the default challenge. Set `--title` to override it. A positional Python evaluator becomes `python3 ./FILE`. With `--command`, each argument is literal. Different paths or interpreter flags can change the fingerprint. List script files and local imports in the fixed inputs.
 
 For standalone Rust evaluators the generated compiler command uses a literal edition in the root Cargo package or inherited workspace package. It falls back to 2021. Check the preview if a nested crate uses another edition. Cargo hints inspect simple literal member and exclusion lists. Review globs and custom targets manually. `excludedFromCargoWorkspace` marks benchmarks under explicitly excluded directories. Scanning never runs Cargo. Use `--include DIR` with `setup --dry-run` to review tracked files before staging. Keep the 64-input limit in mind.

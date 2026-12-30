@@ -291,6 +291,44 @@ function stagedProject(t) {
   return { cwd, env, write, spec, save, commit, run, ok };
 }
 
+test("missing native compilers get a local install hint without disclosing Action diagnostics", (t) => {
+  const { cwd, env, write, run } = stagedProject(t);
+  const missing = (tool, prefix, status = 127) => {
+    const message = `aptllm: ${prefix}${tool}: command not found`;
+    write("score.mjs", `console.error(${JSON.stringify(message)}); process.exit(${status});`);
+    const result = run("baseline");
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.includes(message));
+    return result.stderr;
+  };
+  for (const [tool, prefix] of [["rustc", ""], ["cc", "line 1: "], ["c++", "line 2: "]]) {
+    assert.ok(missing(tool, prefix).includes("Install " + tool + " "));
+  }
+  env.GITHUB_OUTPUT = join(cwd, "result");
+  const action = run("action");
+  assert.equal(action.status, 1);
+  assert.match(action.stderr, /Run aptllm baseline locally/);
+  assert.doesNotMatch(action.stderr, /command not found|Install/);
+  assert.ok(!existsSync(env.GITHUB_OUTPUT));
+  assert.doesNotMatch(missing("rustc", "", 1), /Install/);
+  assert.doesNotMatch(missing("custom-tool", ""), /Install/);
+});
+
+test("check warns when a local TSX validator is missing from staged inputs", (t) => {
+  const { write, spec, save, run } = stagedProject(t);
+  write("verify.tsx", "throw Error('validation must be opt-in')");
+  spec.validate = ["bun", "./verify.tsx"];
+  save();
+  const result = run("check");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Local command file verify\.tsx is absent from inputs/);
+  spec.inputs.push("verify.tsx");
+  save();
+  const staged = run("check");
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.equal(staged.stderr, "");
+});
+
 test("gates run before scoring in fresh trees and reject better but incorrect solutions", (t) => {
   const { cwd, env, write, spec, save, run, ok } = stagedProject(t);
   const plan = ok("check");
