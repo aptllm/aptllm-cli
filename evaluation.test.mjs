@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { submit } from "./kit/aptllm-report.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -902,4 +904,214 @@ test("guides send contributors to actual validation gates and keep regression te
   assert.doesNotMatch(local.stdout, /--reject|--validate/);
   assert.match(local.stdout, /No validation command is declared/);
   assert.match(local.stdout, /regression tests.*pull request/i);
+});
+
+function delivery(responses) {
+  const env = {
+    GITHUB_SHA: "a".repeat(40),
+    GITHUB_RUN_ID: "123",
+    GITHUB_RUN_ATTEMPT: "2",
+    APTLLM_CHALLENGE: "quality",
+    APTLLM_BENCHMARK: "b".repeat(64),
+    APTLLM_RESULT: '{"score":0}',
+    APTLLM_PLATFORM_ORIGIN: "https://api.example",
+    ACTIONS_ID_TOKEN_REQUEST_URL: "https://identity.example/token",
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: "private-request",
+  };
+  let elapsed = 0;
+  const waits = [],
+    bodies = [],
+    audiences = [];
+  const clock = {
+    now: () => elapsed,
+    sleep: async (ms) => {
+      waits.push(ms);
+      elapsed += ms;
+    },
+  };
+  const receipt = {
+    benchmark: env.APTLLM_BENCHMARK,
+    revision: env.GITHUB_SHA,
+    score: 0,
+    run: env.GITHUB_RUN_ID,
+    attempt: env.GITHUB_RUN_ATTEMPT,
+  };
+  const request = async (url, init) => {
+    assert.equal(init.redirect, "error");
+    assert(init.signal instanceof AbortSignal);
+    if (url.origin === "https://identity.example") {
+      assert.equal(init.headers.Authorization, "Bearer private-request");
+      audiences.push(url.searchParams.get("audience"));
+      return Response.json({ value: "private-bearer" });
+    }
+    assert.equal(url.href, "https://api.example/v1/actions/results");
+    assert.equal(init.headers.Authorization, "Bearer private-bearer");
+    assert.equal(init.method, "POST");
+    bodies.push(init.body);
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    if (typeof next === "function")
+      return next(receipt, (ms) => {
+        elapsed += ms;
+      });
+    return next ?? Response.json(receipt);
+  };
+  return {
+    run: () => submit(env, request, clock),
+    waits,
+    bodies,
+    audiences,
+    receipt,
+    env,
+  };
+}
+
+function rejected(status, code, after) {
+  return Response.json(
+    { code, error: "private-server-detail" },
+    {
+      status,
+      headers: after === undefined ? {} : { "Retry-After": after },
+    },
+  );
+}
+
+test("delivery retries only with identical bytes, revision and identity audience", async () => {
+  const d = delivery([
+    rejected(409, "sync_pending", "3"),
+    rejected(429, "rate_limited", "5"),
+  ]);
+  d.env.APTLLM_PUBLIC_CHALLENGE = "quality";
+  assert.deepEqual(await d.run(), d.receipt);
+  assert.deepEqual(d.waits, [3000, 5000]);
+  assert.equal(d.bodies.length, 3);
+  assert.equal(new Set(d.bodies).size, 1);
+  assert.equal(JSON.parse(d.bodies[0]).publicPush, true);
+  const hash = createHash("sha256").update(d.bodies[0]).digest("hex");
+  assert.deepEqual(
+    d.audiences,
+    Array(3).fill("https://api.example/v1/actions/results?sha256=" + hash),
+  );
+});
+
+test("delivery treats conflicts, capacity and malformed reports as final, including older hosts", async () => {
+  for (const [status, code, hint] of [
+    [409, "revision_mismatch", /revision/],
+    [409, "benchmark_mismatch", /benchmark/],
+    [409, "attempt_conflict", /attempt/],
+    [409, "pr_head_unavailable", /head/],
+    [409, "unsigned_revision", /signed/],
+    [409, "sync_stopped", /access/],
+    [409, undefined, /revision/],
+    [409, "other", /revision/],
+    [429, "report_capacity", /capacity/],
+    [422, "invalid_measurement", /metrics/],
+    [400, "invalid_report", /format/],
+    [401, "invalid_identity", /identity/],
+    [403, "wrong_workflow", /default branch/],
+    [403, "sync_pending", /repository/],
+  ]) {
+    const d = delivery([rejected(status, code, "1")]);
+    await assert.rejects(
+      d.run(),
+      (e) => hint.test(e.message) && !e.message.includes("private-"),
+    );
+    assert.equal(d.bodies.length, 1);
+    assert.deepEqual(d.waits, []);
+  }
+  const legacy = delivery([rejected(429)]);
+  await assert.rejects(legacy.run(), /capacity/);
+  assert.deepEqual(legacy.waits, []);
+});
+
+test("delivery respects attempt, deadline and server delay limits", async () => {
+  const d = delivery(
+    Array.from({ length: 3 }, () => rejected(409, "sync_busy", "3")),
+  );
+  await assert.rejects(d.run(), /sync/);
+  assert.deepEqual(d.waits, [3000, 3000]);
+  assert.equal(d.bodies.length, 3);
+  for (const after of [undefined, "120", "invalid", "-5", "0.1"]) {
+    const stalled = delivery([rejected(409, "sync_pending", after)]);
+    await assert.rejects(stalled.run(), /sync/);
+    assert.deepEqual(stalled.waits, []);
+  }
+  const slow = delivery([
+    (_, advance) => {
+      advance(62500);
+      return rejected(503, undefined, "4");
+    },
+  ]);
+  await assert.rejects(slow.run(), /unavailable/);
+  assert.deepEqual(slow.waits, []);
+});
+
+test("delivery can recover from a lost acknowledgment and temporary gateway failures", async () => {
+  const reset = new TypeError("private-network-detail", {
+    cause: { code: "ECONNRESET" },
+  });
+  const d = delivery([reset, new Response("private-html", { status: 502 })]);
+  assert.deepEqual(await d.run(), d.receipt);
+  assert.equal(d.waits.length, 2);
+  assert.equal(new Set(d.bodies).size, 1);
+  const unknown = delivery([new TypeError("private-network-detail")]);
+  await assert.rejects(unknown.run(), (e) => !e.message.includes("private-"));
+  assert.deepEqual(unknown.waits, []);
+});
+
+test("delivery requires a matching receipt and preserves an ineligible score", async () => {
+  for (const patch of [
+    { benchmark: "a".repeat(64) },
+    { revision: "c".repeat(40) },
+    { run: "321" },
+    { attempt: "1" },
+    { score: undefined },
+    { score: "private-server-detail" },
+  ]) {
+    const d = delivery([(r) => Response.json({ ...r, ...patch })]);
+    await assert.rejects(d.run(), /receipt/);
+    assert.deepEqual(d.waits, []);
+  }
+  const d = delivery([(r) => Response.json({ ...r, score: null })]);
+  assert.equal((await d.run()).score, null);
+});
+
+test("delivery rejects oversized receipts and mismatched pull request heads", async () => {
+  const extra = delivery([
+    (r) => Response.json({ ...r, padding: "a".repeat(262144) }),
+  ]);
+  await assert.rejects(extra.run(), /receipt/);
+  const pr = delivery([
+    (r) =>
+      Response.json({ ...r, pullRequest: { number: 1, head: "e".repeat(40) } }),
+  ]);
+  pr.env.APTLLM_PR_NUMBER = "1";
+  pr.env.APTLLM_PR_HEAD = "d".repeat(40);
+  await assert.rejects(pr.run(), /receipt/);
+  assert.deepEqual(pr.waits, []);
+});
+
+test("delivery applies a timeout to both requests and stops at identity errors", async () => {
+  for (const status of [401, 403, 503]) {
+    const d = delivery([]);
+    let calls = 0;
+    const wait = [];
+    const send = async (url, { signal }) => {
+      assert.equal(url.origin, "https://identity.example");
+      assert(signal instanceof AbortSignal);
+      calls++;
+      return rejected(status, undefined, "3");
+    };
+    await assert.rejects(
+      submit(d.env, send, {
+        now: () => 0,
+        sleep: async (ms) => {
+          wait.push(ms);
+        },
+      }),
+      (e) => /identity/.test(e.message) && !e.message.includes("private-"),
+    );
+    assert.equal(calls, status === 503 ? 3 : 1);
+    assert.deepEqual(wait, status === 503 ? [3000, 3000] : []);
+  }
 });
