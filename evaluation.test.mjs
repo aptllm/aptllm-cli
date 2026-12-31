@@ -1703,14 +1703,20 @@ test("a challenge brief describes a bounded tuning task without copying commands
   assert.equal(advice.validation,"declared");
   assert.equal(advice.confirmation.flag,"--confirm");
   assert.deepEqual(advice.confirmation.guards,["time"]);
-  assert.equal(advice.runners.bun,"paired");
-  assert.equal(advice.runners.rust,"paired");
+  assert.deepEqual(advice.runners, {bun:"use-cli",rust:"use-cli"});
+  assert.match(advice.prerequisites,/mandatory validation/i);
   const message=run("--challenge","workers","guide");
   assert.match(message.stdout,/numeric policy/i);
   assert.match(message.stdout,/confirmation/i);
   assert.doesNotMatch(message.stdout,/Reproduce the problem with a failing test|Start with a failing test/);
   assert.doesNotMatch(message.stdout + JSON.stringify(advice),/private-tool|private-argument|private-gate/);
   assert.equal(existsSync(join(cwd,".aptllm")),false);
+  assert.match(message.stdout,/mandatory validation/i);
+  assert.doesNotMatch(message.stdout,/paired search/);
+  delete c.validate;
+  write(manifest,JSON.stringify(c));
+  assert.deepEqual(plan().runners,{bun:"paired",rust:"paired"});
+  assert.match(run("--challenge","workers","guide").stdout,/paired search/);
   c.seeds=[1,2];
   c.criteria=[{name:"count",direction:"min",weight:1}];
   write(manifest,JSON.stringify(c));
@@ -1725,6 +1731,22 @@ test("a challenge brief describes a bounded tuning task without copying commands
   write(manifest,JSON.stringify(c));
   assert.notEqual(plan().runners.bun,"paired");
   assert.equal(plan().runners.rust,"use-cli");
+});
+
+test("project proposers cannot hide mandatory validation behind development-only guidance", (t) => {
+  const {spec,save,run,ok} = stagedProject(t);
+  spec.propose = ["proposal-should-never-start"];
+  save();
+  const brief = ok("guide", "--json");
+  assert.equal(brief.validation, "declared");
+  assert.deepEqual(brief.runners, {bun:"use-cli",rust:"use-cli"});
+  const guide = run("guide").stdout;
+  assert.match(guide, /mandatory validation/i);
+  assert.match(guide, /check --validate/);
+  assert.doesNotMatch(guide, /development only|proposal-should-never-start/);
+  delete spec.validate;
+  save();
+  assert.deepEqual(ok("guide","--json").runners, {bun:"development",rust:"use-cli"});
 });
 
 test("an accepted score is an optional local check under the exact measured rules", t=>{

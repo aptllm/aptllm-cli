@@ -1746,7 +1746,9 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
   const guards = confirmation?.guards ?? [];
   const names = [spec.solution, ...spec.inputs, ...(spec.proposalInputs ?? []), ...(confirmation?.inputs ?? [])];
   const paired = confirmation && new Set(names.map(p => p.toLowerCase())).size === names.length;
-  const simple = !guard && !spec.sharedList && Array.isArray(spec.evaluate) && !spec.seeds;
+  // Shape compatibility alone can direct agents to workers that skip the gate.
+  // Keep these tasks on the CLI until validation is enforced for every proposal.
+  const simple = !guard && !spec.validate && !spec.sharedList && Array.isArray(spec.evaluate) && !spec.seeds;
   const bunSearch = simple && (spec.propose || grid) && names.length <= 129;
   const rustSearch = simple && name !== "default" && grid?.array && paired &&
     !spec.criteria && !spec.subjects && !spec.receiptSchema &&
@@ -1759,7 +1761,9 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
     mode:guard ? "guard" : grid ? "tuning" : "edit",
     confirmation:paired ? { flag:confirmation.flag, guards:guards.map(g=>g.metric) } : null,
     runners:{ bun:bunSearch ? paired ? "paired" : "development" : "use-cli", rust:rustSearch ? "paired" : "use-cli" },
-    prerequisites:"Static assessment only. Inspect runtime, required files and runner version on a trusted checkout.",
+    prerequisites:spec.validate
+      ? "Use the CLI for mandatory validation. Older workers can skip the test. Review the test and prove it rejects a shortcut before comparing scores."
+      : "Static assessment only. Inspect runtime, required files and runner version on a trusted checkout.",
   };
 }
 function briefSummary(b, command) {
