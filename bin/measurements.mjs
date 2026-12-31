@@ -35,21 +35,20 @@ export function reviewNote(result) {
     "\x60" +
     value.replace(/[\x60|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim() +
     "\x60";
+  const repeatability = counts.varied !== undefined;
+  const label = repeatability ? "Repeatability" : "Local comparison";
   const lines = [
-    "### AptLLM · " + literal(challenge) + " · Local comparison",
+    "### AptLLM · " + literal(challenge) + " · " + label,
     "",
     literal(metric) +
       " · " +
       (direction === "min" ? "lower" : "higher") +
       " is better. Both sides used the working evaluator.",
     "",
-    (result.status === "guard" ? counts.held + " held · " : counts.improved + " improved · ") +
-      counts.tied +
-      " tied · " +
-      counts.regressed +
-      " regressed · " +
-      counts.invalid +
-      " invalid",
+    repeatability
+      ? counts.varied + " varied · " + counts.tied + " tied · " + counts.invalid + " invalid"
+      : (result.status === "guard" ? counts.held + " held · " : counts.improved + " improved · ") +
+        counts.tied + " tied · " + counts.regressed + " regressed · " + counts.invalid + " invalid",
     "",
   ];
   if (result.status === "guard") lines.push("Regression guard. Preserve the existing floor.", "");
@@ -64,8 +63,8 @@ export function reviewNote(result) {
     );
   if (result.changedModes?.length)
     lines.push("**Review required.** Editable file permissions changed.", "");
-  else if (result.workingSha256 === result.baseSha256)
-    lines.push("Identical solution bytes. This measures repeatability.", "");
+  else if (result.identical)
+    lines.push("The editable files match the base. Use the revision before your change to measure its effect.", "");
   if (summary.excluded)
     lines.push(
       "**Outside limits.** Invalid pairs are excluded from the summary. Review the failed checks locally.",
@@ -106,19 +105,13 @@ export function reviewNote(result) {
         "",
         "**Regressed criteria in pair " + (i + 1) + "** " + misses.join(", "),
       );
-    if (p.cases)
-      lines.push(
-        "",
-        "Pair " +
-          (i + 1) +
-          " cases · " +
-          p.cases.improved +
-          " improved · " +
-          p.cases.unchanged +
-          " unchanged · " +
-          p.cases.regressed +
-          " regressed",
-      );
+    if (p.cases) {
+      const c = p.cases;
+      const report = c.varied !== undefined
+        ? c.varied + " varied · " + c.unchanged + " unchanged"
+        : c.improved + " improved · " + c.unchanged + " unchanged · " + c.regressed + " regressed";
+      lines.push("", "Pair " + (i + 1) + " cases · " + report);
+    }
   }
   lines.push(
     "",

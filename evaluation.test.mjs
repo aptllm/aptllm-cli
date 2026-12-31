@@ -1713,3 +1713,83 @@ test("an existing command previews its exact invitation with or without the opti
   assert.equal(existsSync(join(cwd,".github/workflows/aptllm-report.yml")),false);
   assert.match(run(...args,"--no-workflow").stdout,/Already configured/);
 });
+
+function varyingMeasurements(t) {
+  const p = stagedProject(t);
+  // Use the call order for deterministic variation, independent of the clock.
+  const marker = JSON.stringify(join(p.cwd, "calls"));
+  p.write("score.mjs", [
+    "import fs from 'node:fs';",
+    "const path = " + marker + ";",
+    "fs.appendFileSync(path, 'x');",
+    "const bytes = fs.statSync(path).size % 2 ? 8 : 7;",
+    "console.log(JSON.stringify({metrics:{bytes,loss:12-bytes},cases:{one:bytes,two:2,three:12-bytes}}));",
+  ].join("\n"));
+  p.spec.criteria = [
+    { name: "bytes", direction: "min", weight: 1 },
+    { name: "loss", direction: "min", weight: 0 },
+  ];
+  p.save();
+  p.commit();
+  return p;
+}
+
+test("unchanged files report variation in scores, criteria and cases without inferring a change", (t) => {
+  const { run, ok, write } = varyingMeasurements(t);
+  const args = ["compare", "--base", "HEAD", "--repeat", "2", "--cases"];
+  const r = ok(...args);
+  assert.equal(r.identical, true);
+  assert.deepEqual(r.counts, { improved: 0, tied: 0, regressed: 0, invalid: 0, varied: 2 });
+  assert.equal(r.summary.valid, 2);
+  assert.deepEqual(r.pairs.map(p => p.delta), [-1, 1]);
+  assert.deepEqual(r.regressedCriteria, []);
+  for (const p of r.pairs) {
+    assert.equal(p.verdict, "varied");
+    assert.deepEqual(p.criteria.map(c => c.verdict), ["varied", "varied"]);
+    assert.deepEqual(p.cases, { varied: 2, unchanged: 1 });
+  }
+  const md = run(...args, "--markdown");
+  assert.equal(md.status, 0, md.stderr);
+  assert.match(md.stdout, /Repeatability/);
+  assert.match(md.stdout, /2 varied · 0 tied · 0 invalid/);
+  assert.match(md.stdout, /cases · 2 varied · 1 unchanged/);
+  assert.doesNotMatch(md.stdout + md.stderr, /improv|regress|private|calls/i);
+  write("cost.txt", "8");
+  const changed = ok(...args);
+  assert.equal(changed.identical, false);
+  assert.equal(changed.counts.improved, 1);
+  assert.equal(changed.counts.regressed, 1);
+  assert.equal(changed.counts.varied, undefined);
+  assert.deepEqual(changed.pairs[0].cases, { improved: 1, unchanged: 1, regressed: 1 });
+  assert.deepEqual(changed.regressedCriteria, [{pair: 1, names: ["loss"]}]);
+});
+
+test("repeatability preserves ties, validation failures and strict regression guards", (t) => {
+  const plain = stagedProject(t);
+  const args = ["compare", "--base", "HEAD"];
+  const tie = plain.ok(...args);
+  assert.equal(tie.identical, true);
+  assert.equal(tie.counts.tied, 1);
+  assert.equal(tie.counts.varied, 0);
+  plain.write("cost.txt", "1");
+  plain.commit();
+  const invalid = plain.run(...args);
+  assert.equal(invalid.status, 1);
+  const report = JSON.parse(invalid.stdout);
+  assert.equal(report.identical, true);
+  assert.equal(report.counts.invalid, 1);
+  assert.equal(report.counts.varied, 0);
+  assert.equal(report.summary.valid, 0);
+  assert.equal(report.validation, "failed");
+  const guard = varyingMeasurements(t);
+  guard.spec.status = "guard";
+  guard.save();
+  const failure = guard.run(...args, "--repeat", "2");
+  assert.equal(failure.status, 1);
+  const data = JSON.parse(failure.stdout);
+  assert.equal(data.identical, true);
+  assert.equal(data.counts.held, 1);
+  assert.equal(data.counts.regressed, 1);
+  assert.equal(data.counts.improved, 0);
+  assert.deepEqual(data.regressedCriteria, [{pair: 1, names: ["loss"]}, {pair: 2, names: ["bytes"]}]);
+});

@@ -199,6 +199,8 @@ In CLI 0.6.1 and later, use `aptllm check --all --report-only quality --require-
 
 ## Reading repeated comparisons
 
+**Measuring the same solution twice** checks repeatability. When the editable files and their executable flags match, `identical` is true. With one evaluator, an open challenge reports a nonzero difference as `varied`, a match as `tied` and a failed measurement as `invalid`. Check `counts.varied` and the signed deltas. Criteria follow the same rule. With `--cases` the totals are `varied` and `unchanged`. Regression guards still enforce the aggregate and every criterion. To measure a change you already committed, choose the revision before that change as your base.
+
 Each comparable pair retains both measurements. The JSON `summary` describes valid pairs using the minimum, median, mean and maximum for each side and for the paired differences. Delta means working minus base, including when lower is better. Check `excluded`, guard failures, `changedInputs` and `regressedCriteria` before interpreting a change. A small delta alone cannot establish a reliable improvement. Separate evaluators have different fingerprints and receive no combined verdict or summary.
 
 To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.

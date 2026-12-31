@@ -1839,7 +1839,7 @@ function caseMap(raw, data) {
   if (fields !== 1 || members !== entries.length) throw Error("Duplicate case keys");
   return new Map(entries);
 }
-function caseSummary(a,b,direction) {
+function caseSummary(a,b,direction,identical) {
   let improved = 0, regressed = 0, unchanged = 0, missing = 0;
   for (const [key,value] of a) {
     if (!b.has(key)) { missing++; continue; }
@@ -1850,6 +1850,7 @@ function caseSummary(a,b,direction) {
   }
   const extra = b.size - (a.size - missing);
   if (missing || extra) throw Error("Case keys differ (" + missing + " missing, " + extra + " extra)");
+  if (identical) return { varied: improved + regressed, unchanged };
   return { improved, regressed, unchanged };
 }
 const compareUsage = "aptllm [--challenge NAME] compare --base REV [--expect-benchmark SHA256] [--base-evaluator INPUT=PATH] [--repeat 1..20] [--cases] [--progress] [--dry-run] [--markdown | --json]";
@@ -1858,7 +1859,7 @@ async function compare(root, selected, args, localManifest, expected) {
     args,
     options: { json: { type:"boolean" }, "base-evaluator": { type: "string", multiple: true }, cases: { type: "boolean" }, markdown: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. JSON is the default. base is the commit SHA, scores are pairs[].base.score and pairs[].working.score. Review counts, warnings, changedInputs and regressedCriteria. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator. Use --markdown for a local review note instead of JSON.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. Identical editable files measure repeatability. Regression guards still apply. JSON is the default. base is the commit SHA, scores are pairs[].base.score and pairs[].working.score. Review counts, warnings, changedInputs and regressedCriteria. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator. Use --markdown for a local review note instead of JSON.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
   if (values.json && values.markdown) throw Error("Choose --json or --markdown.");
   if (values.markdown && (values["dry-run"] || values["base-evaluator"]))
     throw Error("--markdown requires a measured comparison with the same evaluator");
@@ -1957,7 +1958,11 @@ async function compare(root, selected, args, localManifest, expected) {
     executableAtBase.has(path) !== executable.has(candidate[i]));
   if (changedModes.length) comparison.changedModes = changedModes;
   const identical = comparison.baseSha256 === comparison.workingSha256 && !changedModes.length;
-  if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
+  comparison.identical = identical;
+  if (values["dry-run"]) return { ...comparison, dryRun: true };
+  // A strict guard still checks its floor. Without a change to the editable
+  // files or modes, a numeric difference alone cannot credit a contributor.
+  const repeatability = identical && !guard && !adapter;
   if (identical && values.progress && !adapter)
     console.error("Editable files match the base. Measuring repeatability only.");
   const run = (label, bytes) => values.cases
@@ -1967,6 +1972,7 @@ async function compare(root, selected, args, localManifest, expected) {
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
   if (guard) counts.held = 0;
+  if (repeatability) counts.varied = 0;
   for (let i = 0; i < repeat; i++) {
     async function side(label, bytes) {
       const start = performance.now();
@@ -1996,14 +2002,14 @@ async function compare(root, selected, args, localManifest, expected) {
       pairs.push({ base: a, working: b });
       continue;
     }
-    const cases = values.cases && a.caseValues && b.caseValues ? caseSummary(a.caseValues, b.caseValues, config.direction) : undefined;
+    const cases = values.cases && a.caseValues && b.caseValues ? caseSummary(a.caseValues, b.caseValues, config.direction, identical) : undefined;
     delete a.caseValues;
     delete b.caseValues;
-    const result = difference(a.score, b.score, config.direction);
+    const result = difference(a.score, b.score, config.direction, repeatability);
     if (guard && result.verdict === "improved") result.verdict = "held";
     counts[result.verdict]++;
     const criteria = a.metrics && b.metrics ? config.criteria?.map(({ name, direction }) => ({
-      name, direction, ...difference(a.metrics[name], b.metrics[name], direction),
+      name, direction, ...difference(a.metrics[name], b.metrics[name], direction, repeatability),
     })) : undefined;
     if (guard && (result.verdict === "regressed" || criteria?.some(c => c.verdict === "regressed")))
       process.exitCode = 1;
@@ -2039,10 +2045,11 @@ function selectedScore(data, selection) {
     throw Error("Expected a finite numeric report value after scaling");
   return value * selection.scale;
 }
-function difference(a, b, direction) {
+function difference(a, b, direction, repeatability = false) {
   if (a === null || b === null) return { delta: null, verdict: "invalid" };
   const delta = b - a;
   if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
+  if (repeatability && delta !== 0) return { delta, verdict: "varied" };
   const better = direction === "min" ? delta < 0 : delta > 0;
   return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
 }
