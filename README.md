@@ -214,6 +214,14 @@ Each comparable pair retains both measurements. The JSON `summary` describes val
 
 To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.
 
+### Run the comparison you reviewed
+
+Add `--dry-run` to any comparison to inspect it without running project code. Review the base commit, editable file hashes, benchmark, warnings and any changed inputs. For a trusted checkout, copy `plan.command` to run the reviewed comparison. In automation, pass `plan.argv` as literal arguments with the executable first and the shell disabled.
+
+The command resolves the base to a commit and includes `--expect-plan`. That fingerprint covers the challenge, manifest, staged files and executable modes, evaluator choices, repeat count and case reporting. If any of them change, the CLI stops before validation or scoring. Preview again and review the change. Progress, JSON and Markdown output can change without affecting the measurements. A completed guarded run includes `planFingerprint`.
+
+The fingerprint checks local inputs. Review the project, dependencies, hardware and runtime separately. You can still run exploratory comparisons directly.
+
 ## Confirm the selected change
 
 Use development inputs to explore. When the project declares a separate `confirmation` step, reserve those inputs for one selected change. In a trusted checkout, replace NAME with the challenge name, SHA256 with the reviewed development fingerprint and REV with the base commit used during development.
@@ -222,13 +230,9 @@ Use development inputs to explore. When the project declares a separate `confirm
 aptllm --challenge NAME --expect-benchmark SHA256 compare --base REV --confirm --dry-run
 ```
 
-Review the manifest, validation command, evaluator and held-out files. Check that the evaluator really switches inputs. The preview runs no project code. Replace PIN with the returned `confirmation.fingerprint` and keep the same base and solution hashes.
+Review the manifest, validation command, evaluator and held-out files. Check that the evaluator really switches inputs. Run `plan.command` from the preview to keep the reviewed edit and rules together.
 
-```sh
-aptllm --challenge NAME --expect-benchmark SHA256 compare --base REV --confirm --expect-confirmation PIN
-```
-
-The second fingerprint covers the development benchmark, fixed executable modes, challenge status, timeout, confirmation flag, guard rules and additional inputs. You can omit `--expect-confirmation` to review a local pair without a prior pin. Confirmation requires unchanged rules and fixed inputs at the base. A separate base evaluator is incompatible. Both sides use fresh directories for validation and evaluation. Only the confirmation evaluator receives the additional files.
+To compare several edits against the same rules, `--expect-confirmation` takes just the returned `confirmation.fingerprint`. That fingerprint covers the development benchmark, fixed executable modes, challenge status, timeout, confirmation flag, guard rules and additional inputs. Keep confirmation data separate from the search. Confirmation requires unchanged rules and fixed inputs at the base. A separate base evaluator is incompatible. Both sides use fresh directories for validation and evaluation. Only the confirmation evaluator receives the additional files.
 
 For an open challenge, each pair must strictly improve and pass every guard. A tie, mixed evidence, a regression or an invalid pair exits unsuccessfully. A challenge marked `guard` can hold its floor without a gain. Inspect `confirmation.state`, `pairs[].guards`, validation, criteria and project tests before sharing. A normal comparison on these challenges says `scope: "development"`. Keep the two scores separate. Confirmation is local and does not update a badge or prove independent reproduction.
 

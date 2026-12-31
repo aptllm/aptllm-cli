@@ -122,6 +122,7 @@ export function reviewNote(result) {
     "",
     "- Base revision " + literal(result.base),
     "- Benchmark " + literal(result.benchmark),
+    ...(result.planFingerprint ? ["- Reviewed comparison " + literal(result.planFingerprint)] : []),
     ...(result.confirmation ? ["- Confirmation fingerprint " + literal(result.confirmation.fingerprint)] : []),
     "- Base solution SHA-256 " + literal(result.baseSha256),
     "- Working solution SHA-256 " + literal(result.workingSha256),

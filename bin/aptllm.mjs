@@ -1772,7 +1772,7 @@ function briefSummary(b, command) {
     "Use the CLI for edited files. Runners use committed files. Verify validation support before starting a campaign.",
     ...(command && b.confirmation ? [
       "For one selected change, run `" + command + " compare --base HEAD --confirm --dry-run` to preview the confirmation rules.",
-      "After review, run `" + command + " compare --base HEAD --confirm`. Use the same base revision as your development comparison.",
+      "After review, run the preview’s `plan.command` to check the same commit, files and rules. Use the same base revision as your development comparison.",
     ] : []),
     b.confirmation
       ? "Reserve confirmation for the selected change. Compare both revisions with " + b.confirmation.flag +
@@ -1928,14 +1928,48 @@ function caseSummary(a,b,direction,identical) {
   if (identical) return { varied: improved + regressed, unchanged };
   return { improved, regressed, unchanged };
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--expect-benchmark SHA256] [--confirm [--expect-confirmation SHA256]] [--base-evaluator INPUT=PATH] [--repeat 1..20] [--cases] [--progress] [--dry-run] [--markdown | --json]";
+// Reuse the bytes staged for measurement. Editing a file after this check
+// cannot change the copy passed to the validator or the evaluator.
+function comparisonPlan({ comparison, manifest, fixed, original, candidate, baseFixtures,
+  pin, basePin, values, repeat, localManifest }) {
+  const { challenge, base, baseSha256, workingSha256, confirmation, baseEvaluator } = comparison;
+  const modes = files => files.map(bytes => executable.has(bytes));
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    "aptllm-local-comparison-v1", challenge, manifest, base, pin, basePin,
+    confirmation?.fingerprint, baseEvaluator, repeat, !!values.cases,
+    baseSha256, modes(original), workingSha256, modes(candidate),
+    fixed.map(([path, bytes]) => [path, executable.has(bytes), createHash("sha256").update(bytes).digest("hex")]),
+    modes(baseFixtures.map(([, bytes]) => bytes)),
+  ])).digest("hex");
+  const argv = [
+    "aptllm", "--challenge", challenge,
+    ...(localManifest ? ["--challenges-dir=" + posix.dirname(posix.dirname(localManifest))] : []),
+    ...(baseEvaluator ? [] : ["--expect-benchmark", pin]),
+    "compare", "--base", base,
+    ...(repeat > 1 ? ["--repeat", String(repeat)] : []),
+    ...(values.cases ? ["--cases"] : []),
+    ...(confirmation ? ["--confirm", "--expect-confirmation", confirmation.fingerprint] : []),
+    ...(baseEvaluator ? ["--base-evaluator=" + baseEvaluator.input + "=" + baseEvaluator.path] : []),
+    ...(values.progress ? ["--progress"] : []),
+    "--expect-plan", fingerprint,
+  ];
+  // Only render a shell command for literal portable words and ordinary spaces.
+  const command = argv.every(word => /^[-A-Za-z0-9_./= ]+$/.test(word))
+    ? argv.map(word => word.includes(" ") ? JSON.stringify(word) : word).join(" ")
+    : undefined;
+  return { fingerprint, argv, command };
+}
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--expect-plan SHA256] [--expect-benchmark SHA256] [--confirm [--expect-confirmation SHA256]] [--base-evaluator INPUT=PATH] [--repeat 1..20] [--cases] [--progress] [--dry-run] [--markdown | --json]";
 async function compare(root, selected, args, localManifest, expected) {
   const { values } = parseArgs({
     args,
-    options: { json: { type:"boolean" }, confirm: { type:"boolean" }, "expect-confirmation": { type:"string", multiple:true }, "base-evaluator": { type: "string", multiple: true }, cases: { type: "boolean" }, markdown: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { json: { type:"boolean" }, confirm: { type:"boolean" }, "expect-confirmation": { type:"string", multiple:true }, "expect-plan": { type:"string", multiple:true }, "base-evaluator": { type: "string", multiple: true }, cases: { type: "boolean" }, markdown: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Use --confirm only for a selected candidate under the same committed rules. Preview with --dry-run and reuse confirmation.fingerprint with --expect-confirmation SHA256. Every pair must improve and pass guards for an open challenge. Delta is working minus base. Identical editable files measure repeatability. Regression guards still apply. JSON is the default. base is the commit SHA, scores are pairs[].base.score and pairs[].working.score. Review counts, warnings, changedInputs and regressedCriteria. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator. Use --markdown for a local review note instead of JSON.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Use --confirm only for a selected candidate under the same committed rules. Preview with --dry-run. Review the files and rules, then use plan.command or plan.argv to run the same comparison. --expect-plan checks the commit, staged files, rules, repeats and case settings. --expect-confirmation checks the confirmation rules separately. Every pair must improve and pass guards for an open challenge. Delta is working minus base. Identical editable files measure repeatability. Regression guards still apply. JSON is the default. base is the commit SHA, scores are pairs[].base.score and pairs[].working.score. Review counts, warnings, changedInputs and regressedCriteria. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator. Use --markdown for a local review note instead of JSON.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
   if (values.json && values.markdown) throw Error("Choose --json or --markdown.");
+  const expectedPlan = values["expect-plan"];
+  if (expectedPlan && (expectedPlan.length !== 1 || !/^[a-f0-9]{64}$/.test(expectedPlan[0])))
+    throw Error("Use --expect-plan once with the full lowercase plan fingerprint from --dry-run.");
   const expectedConfirmation = values["expect-confirmation"];
   if (expectedConfirmation && (!values.confirm || expectedConfirmation.length !== 1 || !/^[a-f0-9]{64}$/.test(expectedConfirmation[0])))
     throw Error("Use --expect-confirmation once with --confirm and a full lowercase fingerprint.");
@@ -1949,7 +1983,8 @@ async function compare(root, selected, args, localManifest, expected) {
   const name = choose(root, selected, "aptllm");
   const manifest = localManifest ?? posix.join(folder(name), "aptllm.json");
   checkPath(root, manifest);
-  const raw = readFileSync(join(root,manifest), "utf8");
+  const manifestBytes = readFileSync(join(root, manifest));
+  const raw = manifestBytes.toString("utf8");
   const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw);
   requireBenchmark(pin, expected);
   if (expected && values["base-evaluator"]) throw Error("A pinned comparison requires the same benchmark for both sides.");
@@ -1963,7 +1998,7 @@ async function compare(root, selected, args, localManifest, expected) {
   }
   const base = git(["rev-parse", "--verify", "--end-of-options", values.base + "^{commit}"],
     "Cannot resolve local base commit. Run from a Git checkout with the requested revision.").toString().trim();
-  const fixed = [[manifest, Buffer.from(raw)], ...(declaration ? [declaration] : []), ...fixtures];
+  const fixed = [[manifest, manifestBytes], ...(declaration ? [declaration] : []), ...fixtures];
   const descriptor = JSON.parse(raw);
   if (values.confirm && !Object.hasOwn(descriptor, "confirmation"))
     throw Error("No confirmation step is declared. Use the project's independent acceptance checks.");
@@ -2055,7 +2090,14 @@ async function compare(root, selected, args, localManifest, expected) {
   if (changedModes.length) comparison.changedModes = changedModes;
   const identical = comparison.baseSha256 === comparison.workingSha256 && !changedModes.length;
   comparison.identical = identical;
-  if (values["dry-run"]) return { ...comparison, dryRun: true };
+  if (values["dry-run"] || expectedPlan) {
+    const plan = comparisonPlan({ comparison, manifest, fixed, original, candidate, baseFixtures,
+      pin, basePin, values, repeat, localManifest });
+    if (expectedPlan && expectedPlan[0] !== plan.fingerprint)
+      throw Error("Comparison plan changed. Review the base, files and settings with --dry-run before measuring.");
+    if (values["dry-run"]) return { ...comparison, dryRun: true, plan };
+    comparison.planFingerprint = plan.fingerprint;
+  }
   // A strict guard still checks its floor. Without a change to the editable
   // files or modes, a numeric difference alone cannot credit a contributor.
   const repeatability = identical && !guard && !adapter;

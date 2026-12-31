@@ -2247,3 +2247,124 @@ test("confirmation handles multi-file profiles, empty guards, and a selected sca
   spec.confirmation.inputs=["part.txt"];save();
   assert.match(run(...compare,"--dry-run").stderr,/confirmation/);
 });
+
+function refusedPlan(result) {
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Comparison plan changed.+--dry-run/);
+  assert.doesNotMatch(result.stderr, /Pair .* start /);
+}
+
+test("reviewed comparison replays the selected edit, resolved commit, rules and measurements", (t) => {
+  const { cwd, write, ok, run, compare } = confirmationProject(t);
+  write("cost.txt", "6");
+  const preview = ok(...compare, "--cases", "--repeat", "2", "--dry-run");
+  const { plan } = preview;
+  assert.match(plan.fingerprint, /^[a-f0-9]{64}$/);
+  assert.deepEqual(plan.argv, [
+    "aptllm", "--challenge", "default", "--expect-benchmark", preview.benchmark,
+    "compare", "--base", preview.base, "--repeat", "2", "--cases", "--confirm",
+    "--expect-confirmation", preview.confirmation.fingerprint, "--expect-plan", plan.fingerprint,
+  ]);
+  assert.equal(plan.command, plan.argv.join(" "));
+  assert.doesNotMatch(JSON.stringify(plan), /holdout|score\.mjs|test\.mjs/);
+  const exact = plan.argv.slice(1);
+  const guarded = ["--expect-plan", plan.fingerprint, "--progress"];
+  assert.deepEqual(ok(...exact, "--dry-run").plan, plan);
+  const result = ok(...exact, "--json", "--progress");
+  assert.equal(result.planFingerprint, plan.fingerprint);
+  assert.equal(result.workingSha256, preview.workingSha256);
+  assert.equal(result.confirmation.state, "passed");
+  assert.equal(result.pairs.length, 2);
+  assert.equal(result.pairs[0].cases.improved, 1);
+  const review = run(...exact, "--markdown");
+  assert.equal(review.status, 0, review.stderr);
+  assert.ok(review.stdout.includes(plan.fingerprint));
+  for (const changed of [
+    [...compare, "--repeat", "2"],
+    [...compare, "--cases"],
+    ["compare", "--base", "HEAD", "--repeat", "2", "--cases"],
+  ]) refusedPlan(run(...changed, ...guarded));
+  write("cost.txt", "5");
+  refusedPlan(run(...exact, "--progress"));
+  write("cost.txt", "6");
+  execFileSync("git", ["-c", "user.name=Tester", "-c", "user.email=test@example.org",
+    "commit", "--allow-empty", "-qm", "move HEAD"], {cwd});
+  refusedPlan(run(...compare, "--repeat", "2", "--cases", ...guarded));
+  assert.equal(ok(...exact, "--dry-run").base, preview.base);
+});
+
+test("reviewed comparison binds secondary files, staged modes, manifest and fixed inputs", (t) => {
+  const { cwd, spec, write, save, commit, ok, run } = stagedProject(t);
+  spec.evaluate = {command: ["node", "score.mjs"], editable: ["part.txt"]};
+  const marker = join(cwd, "started");
+  write("test.mjs", `import fs from "node:fs";fs.writeFileSync(${JSON.stringify(marker)}, "started");`);
+  write("part.txt", "a");
+  save();
+  commit();
+  write("cost.txt", "6");
+  const args = ["compare", "--base", "HEAD"];
+  const { plan } = ok(...args, "--dry-run");
+  const guarded = [...args, "--expect-plan", plan.fingerprint, "--progress"];
+  write("part.txt", "b");
+  refusedPlan(run(...guarded));
+  write("part.txt", "a");
+  if (process.platform !== "win32") {
+    for (const file of ["cost.txt", "part.txt", "test.mjs"]) {
+      chmodSync(join(cwd, file), 0o755);
+      refusedPlan(run(...guarded));
+      chmodSync(join(cwd, file), 0o644);
+    }
+  }
+  assert.equal(ok(...guarded, "--dry-run").plan.fingerprint, plan.fingerprint);
+  spec.timeoutMs++;
+  save();
+  refusedPlan(run(...guarded));
+  spec.timeoutMs--;
+  save();
+  write("score.mjs", "throw Error('never start this')");
+  refusedPlan(run(...guarded));
+  assert.ok(!existsSync(marker));
+});
+
+test("reviewed comparison preserves a custom manifest and alternate base evaluator with spaces", (t) => {
+  const { cwd, spec, write, ok, run } = stagedProject(t);
+  mkdirSync(join(cwd, "my checks", "rate"), {recursive:true});
+  write("my checks/rate/aptllm.json", JSON.stringify(spec));
+  write("earlier scorer.mjs", 'console.log(JSON.stringify({score:17}))');
+  write("cost.txt", "6");
+  const preview = ok("--challenge", "rate", "--challenges-dir", "my checks/",
+    "compare", "--base", "HEAD", "--base-evaluator", "score.mjs=earlier scorer.mjs",
+    "--progress", "--dry-run");
+  const { plan } = preview;
+  assert.ok(plan.argv.includes("--progress"));
+  assert.ok(!plan.argv.includes("--expect-benchmark"));
+  assert.ok(plan.command.includes('"--challenges-dir=my checks"'));
+  assert.ok(plan.command.includes('"--base-evaluator=score.mjs=earlier scorer.mjs"'));
+  const exact = plan.argv.slice(1);
+  assert.deepEqual(ok(...exact, "--dry-run").plan, plan);
+  const replay = ok(...exact);
+  assert.equal(replay.planFingerprint, plan.fingerprint);
+  assert.equal(replay.pairs[0].base.score, 17);
+  assert.equal(replay.pairs[0].working.score, 6);
+  write("earlier scorer.mjs", 'console.log(JSON.stringify({score:19}))');
+  refusedPlan(run(...exact));
+});
+
+test("reviewed comparison needs one complete lowercase plan digest", (t) => {
+  const { run, ok } = stagedProject(t);
+  const args = ["compare", "--base", "HEAD", "--progress"];
+  const { fingerprint } = ok(...args, "--dry-run").plan;
+  for (const extra of [
+    ["--expect-plan="], ["--expect-plan", "f".repeat(63)], ["--expect-plan", "A".repeat(64)],
+    ["--expect-plan", fingerprint, "--expect-plan", fingerprint], ["--expect-plan"],
+  ]) {
+    const invalid = run(...args, ...extra);
+    assert.equal(invalid.status, 1);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /--expect-plan/);
+    assert.doesNotMatch(invalid.stderr, /Pair .* start /);
+  }
+  refusedPlan(run(...args, "--expect-plan", "0".repeat(64), "--dry-run"));
+  assert.match(run("compare", "--help").stdout, /plan\.command/);
+});
