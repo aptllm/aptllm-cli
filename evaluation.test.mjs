@@ -2368,3 +2368,24 @@ test("reviewed comparison needs one complete lowercase plan digest", (t) => {
   refusedPlan(run(...args, "--expect-plan", "0".repeat(64), "--dry-run"));
   assert.match(run("compare", "--help").stdout, /plan\.command/);
 });
+
+test("the authoring schema documents local confirmation inputs and guard rules", (t) => {
+  const { ok } = stagedProject(t);
+  const schema = ok("schema");
+  assert.ok(!schema.required.includes("confirmation"));
+  const step = schema.properties.confirmation;
+  assert.ok(step, "confirmation is missing from aptllm schema");
+  assert.equal(step.additionalProperties, false);
+  assert.deepEqual(step.required, ["flag"]);
+  const { flag, inputs, guards } = step.properties;
+  assert.deepEqual(flag.enum, ["--confirm", "--confirmation"]);
+  assert.equal(inputs.maxItems, 16);
+  assert.equal(inputs.uniqueItems, true);
+  assert.equal(inputs.items.pattern, schema.properties.solution.pattern);
+  assert.equal(guards.items.additionalProperties, false);
+  assert.deepEqual(guards.items.required, ["metric", "direction"]);
+  assert.deepEqual(guards.items.properties.direction.enum, ["min", "max"]);
+  assert.equal(guards.items.properties.tolerance.minimum, 0);
+  assert.equal(guards.items.properties.tolerance.default, 0);
+  assert.match(step.description, /--confirm/);
+});

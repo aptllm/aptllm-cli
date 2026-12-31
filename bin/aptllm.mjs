@@ -2358,7 +2358,10 @@ async function main() {
     }
   }
   if (command === "schema" && !args.length && !selected) {
-    const schema = z.toJSONSchema(configSchema, { io: "input" });
+    // Describe optional confirmation without requiring development commands
+    // to parse or stage a project's separate confirmation data.
+    const authoring = configSchema.extend({ confirmation: confirmationSchema.optional() });
+    const schema = z.toJSONSchema(authoring, { io: "input" });
     schema.title = "AptLLM challenge";
     schema.description = "Paths are relative to the repository root. Run aptllm check for file and scoring constraints.";
     Object.assign(schema.properties.solution, {
@@ -2370,6 +2373,11 @@ async function main() {
     const [literal, shared] = schema.properties.inputs.anyOf;
     literal.uniqueItems = true;
     shared.properties.extra.uniqueItems = true;
+    const step = schema.properties.confirmation;
+    step.description = "Use compare --confirm for a selected change. Review both revisions with the same rules.";
+    step.properties.inputs.uniqueItems = true;
+    step.properties.inputs.description = "Separate files for confirmation scoring only. Keep paths distinct from other inputs and editable files.";
+    step.properties.guards.description = "Use a distinct metric name for each guard. Tolerance is the largest permitted loss in the metric’s units.";
     schema.properties.evaluate.description = "Literal argv or a staged execution profile. Command prints a JSON result.";
     schema.properties.validate.description = "Literal test argv. Each candidate must pass in a fresh stage before measurement.";
     schema.properties.status.description = "Open targets invite improvements. Guards check for regressions.";
