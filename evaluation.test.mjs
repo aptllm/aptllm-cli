@@ -1770,7 +1770,7 @@ test("a reviewed guide keeps the expected benchmark in every next step and the a
   const guide = run("--challenge", "default", "guide", "--expect-benchmark=" + hash);
   assert.equal(guide.status, 0, guide.stderr);
   for (const step of ["check`", "check --validate`", "check --validate --reject FILE",
-                      "baseline", "compare --base HEAD --dry-run", "compare --base HEAD --repeat 3 --progress"]) {
+                      "baseline", "compare --base HEAD --repeat 3 --progress --dry-run"]) {
     assert.ok(guide.stdout.includes(prefix + " " + step), step);
   }
   assert.doesNotMatch(guide.stdout, /aptllm --challenge default (?!--expect-benchmark )/);
@@ -2388,4 +2388,36 @@ test("the authoring schema documents local confirmation inputs and guard rules",
   assert.equal(guards.items.properties.tolerance.minimum, 0);
   assert.equal(guards.items.properties.tolerance.default, 0);
   assert.match(step.description, /--confirm/);
+});
+
+test("a contribution guide previews the same three pairs that the user reviews and runs", t => {
+  const { cwd, run, ok, write } = stagedProject(t);
+  const fingerprint = ok("check").benchmark;
+  const prefix = ["--challenge", "default", "--expect-benchmark", fingerprint];
+  const pinned = run(...prefix, "guide");
+  assert.equal(pinned.status, 0, pinned.stderr);
+  const created = run("setup", "--invite-only");
+  assert.equal(created.status, 0, created.stderr);
+  const invitation = readFileSync(join(cwd, ".github/aptllm/default.md"), "utf8");
+  for (const [text, scope] of [[pinned.stdout, prefix], [invitation, prefix.slice(0, 2)]]) {
+    const lines = text.split("\n").filter(x => x.startsWith("aptllm ") && x.includes(" compare "));
+    assert.deepEqual(lines, ["aptllm " + scope.join(" ") + " compare --base HEAD --repeat 3 --progress --dry-run"]);
+    assert.match(text, /plan\.argv/);
+    assert.match(text, /plan\.command/);
+    assert.match(text, /--expect-plan/);
+    assert.match(text.split("\n").find(x=>x.startsWith("> Read ")), /plan\.argv/);
+  }
+  write("cost.txt", "6");
+  const line = pinned.stdout.split("\n").find(x=>x.startsWith("aptllm ") && x.includes(" compare "));
+  const preview = ok(...line.split(" ").slice(1));
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.validation, "pending");
+  assert.ok(preview.plan.argv.includes(preview.base));
+  assert.equal(preview.plan.argv[preview.plan.argv.indexOf("--repeat") + 1], "3");
+  const exact = preview.plan.argv.slice(1);
+  const actual = ok(...exact);
+  assert.equal(actual.planFingerprint, preview.plan.fingerprint);
+  assert.equal(actual.counts.improved, 3);
+  write("cost.txt", "5");
+  refusedPlan(run(...exact));
 });
