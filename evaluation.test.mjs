@@ -2882,3 +2882,49 @@ test("mixed guard repeats count a passing floor, tie, secondary loss and invalid
   assert.equal(md.status, 1);
   assert.match(md.stdout, /1 held · 1 tied · 1 regressed · 1 invalid/);
 });
+
+test("misspelled confirmation rules stop checks, measurements and setup without exposing private details", t => {
+  const {cwd, spec, write, save, commit, run} = stagedProject(t);
+  const marker = join(cwd, "ran");
+  write("test.mjs", 'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+',"ran")');
+  const guard = {metric:"memory", direction:"min"};
+  spec.confirmation = {flag:"--confirm", guard:[guard]};
+  save();
+  commit();
+  for (const request of [
+    ["check"], ["check","--all"], ["check","--validate"], ["baseline"],
+    ["compare","--base","HEAD"], ["compare","--base","HEAD","--confirm"],
+    ["setup","--invite-only"], ["setup","--all","--dry-run"], ["guide"],
+  ]) {
+    const result = run(...request);
+    assert.equal(result.status,1,request.join(" "));
+    assert.match(result.stderr,/confirmation.*guards/);
+    assert.equal(result.stdout,"");
+    assert.equal(existsSync(marker),false);
+    assert.equal(existsSync(join(cwd,".github")),false);
+  }
+  const diagnosis=run("guide","--json");
+  assert.equal(diagnosis.status,0,diagnosis.stderr);
+  const brief=JSON.parse(diagnosis.stdout);
+  assert.match(brief.confirmationError,/confirmation.*guards/);
+  assert.equal(brief.confirmation,null);
+  assert.equal(brief.solverDiscovery,undefined);
+  for (const fields of [
+    {input:["private.txt"]}, {guards:null}, {guards:[guard,guard]},
+    {guards:[{...guard, tolerance:null}]}, {guards:[{...guard, private_typo:1}]},
+    {inputs:["unknown","UNKNOWN"]}, {inputs:["aptllm.json"]},
+    {inputs:["test.mjs/child"]}, {inputs:["COST.TXT"]},
+  ]) {
+    spec.confirmation={flag:"--confirmation",...fields};
+    save();
+    const check=run("check");
+    assert.equal(check.status,1);
+    assert.match(check.stderr,/confirmation/);
+    assert.doesNotMatch(check.stderr,/private/);
+  }
+  spec.confirmation={flag:"--confirm",inputs:["not-on-this-machine.txt"],guards:[guard]};
+  save();
+  const check=run("check");
+  assert.equal(check.status,0,check.stderr);
+  assert.equal(existsSync(marker),false);
+});

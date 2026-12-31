@@ -644,7 +644,7 @@ function challengeDefinition(root, raw) {
     config.sharedList = shared;
   }
   // Keep held-out files out of development staging and the benchmark hash.
-  return {config, declaration, confirmationInputs: manifest.confirmation?.inputs};
+  return {config, declaration, confirmation: manifest.confirmation};
 }
 
 // Read declarations, including shared lists, without staging other projects'
@@ -669,7 +669,7 @@ function protectBenchmarks(root, outputs, selected, proposed) {
         ". Run aptllm --challenge " + name + " check before setup. No files changed.");
     }
     const spec = definition.config;
-    const held = confirmationSchema.shape.inputs.safeParse(definition.confirmationInputs);
+    const held = confirmationSchema.shape.inputs.safeParse(definition.confirmation?.inputs);
     if (!held.success)
       throw Error("Check confirmation inputs for " + name + " in its manifest. No files changed.");
     const paths = [
@@ -691,8 +691,12 @@ function protectBenchmarks(root, outputs, selected, proposed) {
   }
 }
 
-function inspectChallenge(root, raw) {
-  const {config, declaration, confirmationInputs} = challengeDefinition(root, raw);
+function inspectChallenge(root, raw, name, {manifest = posix.join(folder(name), "aptllm.json"), diagnose = false} = {}) {
+  const {config, declaration, confirmation} = challengeDefinition(root, raw);
+  // Validate the declaration before any validation or measurement command.
+  // Static inspection does not need access to the held-out files themselves.
+  if (confirmation !== undefined && !diagnose && !confirmationRule(config, {confirmation}, manifest))
+    throw Error(confirmationHelp(name));
   if (!Array.isArray(config.evaluate)) {
     const profile = config.evaluate;
     if (profile.result && (config.criteria || config.seeds)) throw Error("A native result selector requires scalar scoring");
@@ -725,7 +729,7 @@ function inspectChallenge(root, raw) {
   if (total > 8388608 || Buffer.byteLength(raw) > 1048576)
     throw Error("Challenge exceeds GitHub sync limits");
   const pin = fingerprint(config, fixtures);
-  return { config, paths, pin, candidate, fixtures, declaration, confirmationInputs };
+  return { config, paths, pin, candidate, fixtures, declaration, confirmation };
 }
 // Expand only explicitly selected tracked files. Store literal paths so
 // hosted and offline evaluations hash exactly the same inputs.
@@ -936,7 +940,7 @@ function repositorySetup(root, dryRun, options) {
   if (names.length > 32) throw Error("Hosted repositories support up to 32 challenges. Select a subset in aptllm.hosted.json.");
   const specs = names.map(name => {
     const path = posix.join(folder(name), "aptllm.json");
-    return inspectChallenge(root, existing(root, path)).config;
+    return inspectChallenge(root, existing(root, path), name).config;
   });
   const workflow = ".github/workflows/aptllm-report.yml";
   const estimate = checkCatalog(root, names, specs, selection);
@@ -1103,7 +1107,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   }
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
-  const definition = inspectChallenge(root, raw);
+  const definition = inspectChallenge(root, raw, name);
   const { config, pin, fixtures, candidate } = definition;
   stagingHints(root, config);
   if (!manifestOnly && !inviteOnly && !noWorkflow) {
@@ -1698,6 +1702,11 @@ const confirmationSchema = z.strictObject({
     tolerance: z.number().nonnegative().default(0),
   })).default([]),
 });
+function confirmationHelp(name) {
+  return "Check confirmation inputs and rules for " + name + " in aptllm.json. " +
+    "Use flag (--confirm or --confirmation), optional inputs and guards (plural). Keep paths distinct from development files. " +
+    "Each guard needs a unique metric and direction, with optional nonnegative tolerance. No files changed.";
+}
 function confirmationRule(spec, raw, manifest) {
   const parsed = confirmationSchema.safeParse(raw.confirmation);
   if (!parsed.success) return;
@@ -1774,6 +1783,7 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
     timeoutMs:spec.timeoutMs, seeds:spec.seeds?.length,
     mode:guard ? "guard" : grid ? "tuning" : "edit",
     confirmation:paired ? { flag:confirmation.flag, guards:guards.map(g=>g.metric) } : null,
+    ...(raw.confirmation !== undefined && !confirmation && {confirmationError:confirmationHelp(name)}),
     runners:{ bun:bunSearch ? paired ? "paired" : "development" : "use-cli", rust:rustSearch ? "paired" : "use-cli" },
     ...(grid && bunSearch && {solverDiscovery:{directory:"solvers",dimensions:raw.bounds.length}}),
     prerequisites:spec.validate
@@ -1886,12 +1896,12 @@ function localGuide(name, spec, { firstSteps = true, legacy = false, reviewed = 
     ]),
   ].join("\n");
 }
-function inspect(name) {
+function inspect(name, options) {
   const root = process.cwd();
   const path = posix.join(folder(name), "aptllm.json");
   checkPath(root, path);
   const raw = readFileSync(path, "utf8");
-  const { config: spec, pin: benchmark, candidate, fixtures } = inspectChallenge(root, raw);
+  const { config: spec, pin: benchmark, candidate, fixtures } = inspectChallenge(root, raw, name, options);
   return { spec, benchmark, candidate, fixtures, raw };
 }
 async function trial(root, name, args) {
@@ -1925,7 +1935,7 @@ Run trusted code in a temporary directory. Include all fixed files. Repeat --edi
     JSON.stringify(proposedChallenge(root, name, positionals, values), null, 2) +
     `
 `;
-  const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+  const { config, pin, candidate, fixtures } = inspectChallenge(root, raw, name);
   stagingHints(root, config);
   return { ...await evaluate(root, name, config, pin, "trial", candidate, fixtures), provisional: true };
 }
@@ -2024,7 +2034,7 @@ async function compare(root, selected, args, localManifest, expected) {
   checkPath(root, manifest);
   const manifestBytes = readFileSync(join(root, manifest));
   const raw = manifestBytes.toString("utf8");
-  const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw);
+  const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw, name, {manifest});
   requireBenchmark(pin, expected);
   if (expected && values["base-evaluator"]) throw Error("A pinned comparison requires the same benchmark for both sides.");
   function git(args, failure, maxBuffer = 1048576) {
@@ -2355,7 +2365,7 @@ async function main() {
     checkPath(root, path);
     if (command === "compare") return compare(root, selected, args, path, expected);
     const raw = readFileSync(path, "utf8");
-    const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
+    const { config, pin, candidate, fixtures } = inspectChallenge(root, raw, selected, {manifest:path});
     requireBenchmark(pin, expected);
     return guardMeasurement(evaluate(root, selected, config, pin, command === "check" ? checkMode : command, candidate, fixtures, reject),limit);
   }
@@ -2597,7 +2607,7 @@ async function main() {
         ...list(root).map(({name,status}) => "    aptllm --challenge " + name + " guide  # " + status),
       ].join("\n");
     const name = choose(root, selected ?? project.starter, "aptllm");
-    const {spec, benchmark, candidate, raw} = inspect(name);
+    const {spec, benchmark, candidate, raw} = inspect(name, {diagnose:guideJSON});
     requireBenchmark(benchmark, expected);
     const brief = challengeBrief(name, spec, JSON.parse(raw), candidate, benchmark);
     if (guideJSON) return brief;
