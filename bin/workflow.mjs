@@ -12,6 +12,38 @@ export function needsValidationAction(spec) {
   );
 }
 export function workflowContent(names, specs, manual = false, hosted = false, designated = []) {
+  return render(names, specs, manual, hosted, designated, names.length > 1);
+}
+
+// The pinned sender has a 65s deadline. Keep requests sequential and reserve
+// time for a stalled process to exit before starting the next name.
+const setupMinutes = 2;
+const senderSeconds = 70;
+const killSeconds = 5;
+export function reportMinutes(count) {
+  if (count === 1) return 5;
+  return 2 * setupMinutes + Math.ceil(count * (senderSeconds + killSeconds) / 60) + 1;
+}
+
+function reportSummary(names) {
+  // Only literal validated names and runner outcomes reach the summary.
+  return [
+    "      - name: Check report delivery",
+    "        if: ${{ !cancelled() }}",
+    "        run: |",
+    "          {",
+    "            echo '### AptLLM delivery'",
+    ...names.map((name, i) =>
+      "            echo \"- **" + name + "** — ${{ steps.r" + i + ".outcome == 'success' && 'confirmed' || 'pending' }}\""),
+    "            echo",
+    "            echo 'For pending names, check the measurement and workspace receipt before rerunning. Confirmation does not imply publication.'",
+    '          } >> "$GITHUB_STEP_SUMMARY"',
+  ];
+}
+
+function render(names, specs, manual, hosted, designated, budgeted) {
+  if (names.some(name => !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name)))
+    throw Error("Invalid workflow challenge name");
   const pin = validationPin;
   const lines = [
     "name: AptLLM repository measurements",
@@ -62,12 +94,13 @@ export function workflowContent(names, specs, manual = false, hosted = false, de
     "    needs: evaluate",
     "    if: ${{ !cancelled() && needs.evaluate.result != 'skipped' && vars.APTLLM_PLATFORM_ORIGIN != '' }}",
     "    runs-on: ubuntu-24.04",
-    "    timeout-minutes: 5",
+    "    timeout-minutes: " + (budgeted ? reportMinutes(names.length) : 5),
     "    permissions:",
     "      contents: read",
     "      id-token: write",
     "    steps:",
     "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    ...(budgeted ? ["        id: sender", "        timeout-minutes: " + setupMinutes] : []),
     "        with:",
     "          repository: aptllm/aptllm-cli",
     "          ref: " + pin,
@@ -75,12 +108,16 @@ export function workflowContent(names, specs, manual = false, hosted = false, de
     "          sparse-checkout: kit/aptllm-report.ts",
     "          sparse-checkout-cone-mode: false",
     "      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903",
+    ...(budgeted ? ["        id: runtime", "        timeout-minutes: " + setupMinutes] : []),
     "        with:",
     "          node-version: 24",
     "          package-manager-cache: false",
     ...names.flatMap((name, i) => [
       "      - name: Report " + name,
-      "        if: ${{ !cancelled() && needs.evaluate.outputs.result" +
+      ...(budgeted ? ["        id: r" + i] : []),
+      "        if: ${{ !cancelled() && " +
+        (budgeted ? "steps.sender.outcome == 'success' && steps.runtime.outcome == 'success' && " : "") +
+        "needs.evaluate.outputs.result" +
         i +
         " != '' && needs.evaluate.outputs.pin" +
         i +
@@ -93,8 +130,9 @@ export function workflowContent(names, specs, manual = false, hosted = false, de
         : []),
       "          APTLLM_BENCHMARK: ${{ needs.evaluate.outputs.pin" + i + " }}",
       "          APTLLM_RESULT: ${{ needs.evaluate.outputs.result" + i + " }}",
-      "        run: node kit/aptllm-report.ts",
+      "        run: " + (budgeted ? "timeout --kill-after=" + killSeconds + "s " + senderSeconds + "s " : "") + "node kit/aptllm-report.ts",
     ]),
+    ...(budgeted ? reportSummary(names) : []),
   ];
   return lines.join("\n") + "\n";
 }
@@ -109,26 +147,57 @@ export function generatedWorkflow(text) {
   const manual = !text.includes("\n  push:\n");
   const hosted = text.includes('\n          hosted: "true"\n');
   const runtime = text.includes("uses: oven-sh/setup-bun@") ? "bun" : "node";
-  const current = workflowContent(names, [{ evaluate: [runtime] }], manual, hosted, designated);
+  const specs = [{ evaluate: [runtime] }];
+  if (names.length > 1) {
+    const current = workflowContent(names, specs, manual, hosted, designated);
+    if (text === current) return { names, designated, manual, hosted, current, pin: validationPin };
+  }
+  // Keep the earlier job layout intact for a pin-only update. Moving to
+  // the per-catalog timeout and summary requires a separate review.
+  const current = render(names, specs, manual, hosted, designated, false);
   const previous = current
     .replaceAll("uses: aptllm/aptllm-cli@" + validationPin, "uses: aptllm/aptllm-cli@" + previousPin)
     .replace("          ref: " + validationPin + "\n", "          ref: " + previousPin + "\n");
   if (text !== current && text !== previous) return;
-  return { names, designated, manual, hosted, current, pin: text === current ? validationPin : previousPin };
+  return { names, designated, manual, hosted, current, pin: text === current ? validationPin : previousPin,
+    fixedBudget: names.length > 1 };
 }
 
-// One unified hunk, without shelling out to Git or reading the user's config.
+// Generate a unified diff without shelling out to Git or reading local config.
 export function workflowDiff(path, original, content) {
   if (original === content) return "No workflow changes.";
   const a = original ? original.trimEnd().split("\n") : [];
   const b = content.trimEnd().split("\n");
+  const header = [original ? "--- a/" + path : "--- /dev/null", "+++ b/" + path];
+  // Pin changes preserve line numbers. Show unchanged permissions and
+  // triggers as context, even when two pins are many steps apart.
+  if (a.length === b.length) {
+    const hunks = [];
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] === b[i]) continue;
+      const start = Math.max(0, i - 3), end = Math.min(a.length, i + 4);
+      const last = hunks.at(-1);
+      if (last && start <= last.end) last.end = end;
+      else hunks.push({ start, end });
+    }
+    const lines = [...header];
+    for (const { start, end } of hunks) {
+      const range = (start + 1) + "," + (end - start);
+      lines.push("@@ -" + range + " +" + range + " @@");
+      for (let i = start; i < end; i++) {
+        if (a[i] === b[i]) lines.push(" " + a[i]);
+        else lines.push("-" + a[i], "+" + b[i]);
+      }
+    }
+    return lines.join("\n");
+  }
   let first = 0, suffix = 0;
   while (first < a.length && a[first] === b[first]) first++;
   while (suffix < Math.min(a.length, b.length) - first &&
       a.at(-1 - suffix) === b.at(-1 - suffix)) suffix++;
   const start = Math.max(0, first - 3), trim = Math.max(0, suffix - 3);
   return [
-    original ? "--- a/" + path : "--- /dev/null", "+++ b/" + path,
+    ...header,
     "@@ -" + (a.length ? start + 1 : 0) + "," + (a.length - trim - start) +
       " +" + (start + 1) + "," + (b.length - trim - start) + " @@",
     ...a.slice(start, first).map(line => " " + line),

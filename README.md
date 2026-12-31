@@ -10,17 +10,17 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.12.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.13.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.12.0
-curl -fsSLO "$release/aptllm-cli-0.12.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.13.0
+curl -fsSLO "$release/aptllm-cli-0.13.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.12.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.13.0.tgz
 aptllm --version
 ```
 
@@ -137,9 +137,26 @@ Use fresh build directories for paired measurements. Keep any warm development b
 
 Run `aptllm --challenges-dir .strategy --challenge local-bench check` to read `.strategy/local-bench/aptllm.json`. Use the same flags with `baseline` or `compare --base HEAD --dry-run`. Paths inside the manifest remain relative to the repository root. Keep the directory ignored in Git. This option does not change Git settings, install workflows or enable hosted discovery. A local manifest missing from the base will appear in `changedInputs`.
 
+## Preview a benchmark you already run
+
+Run `aptllm scan .` to find existing checks. Choose a production file, a test that exits nonzero on an incorrect shortcut and an evaluator that prints JSON with a finite `score`. Keep their dependencies in the fixed inputs. From a trusted checkout substitute the actual files and commands.
+
+```sh
+aptllm --challenge latency setup src/kernel.py min tests/check.py bench.py \
+  --command '["python3","-I","-B","bench.py"]' \
+  --validate '["python3","-I","-B","tests/check.py"]' \
+  --title "Reduce latency" --metric "Milliseconds" --dry-run
+```
+
+Review the proposed manifest, README link, validation steps and optional manual workflow together. Use `--no-workflow` for a local guide and badge without touching CI. If the README itself affects scoring, use `--manifest-only` and copy `aptllm --challenge latency guide` to a separate page. Preview first, then remove `--dry-run` only for the files you intend to write. Review `git diff` and new files before committing. The preview cannot prove that a command runs or that the benchmark rejects invalid changes.
+
 ## Give an agent a local task
 
 Run `aptllm --challenge NAME guide` to see the manifest, editable files, scoring direction and local commands for a configured challenge. Start with the static file check. Review the test and evaluator before running project code. Record a baseline before editing. The guide also includes a copyable agent request. It works with custom CI and manifest-only setup and leaves your repository, workflows and agent instructions untouched.
+
+For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits command arguments and file contents. File names, identifiers and metric labels can still be private. Compatibility describes the manifest shape. Check the installed [runner](https://github.com/aptllm/aptllm-runner#choose-an-execution-path), current revision, data and toolchain before trying a campaign. Use the CLI for paired edits to working files.
+
+With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
@@ -166,6 +183,8 @@ Starting with CLI 0.10.0, repositories can keep the full local suite and choose 
 
 Use `aptllm check --hosted --validate` to require passing gates on the selection and `aptllm baseline --hosted` for trusted measurements. `check --all` still inspects all local manifests. `setup --all --dry-run` previews a workflow for the selected names. Use `aptllm check --hosted --require-workflow` to check the selected manifests and both jobs in a generated workflow. With a custom reporter, omit `--require-workflow` and review the steps, permissions and pins manually. Generated steps with `hosted: "true"` recheck membership before execution. A stale step fails if its name or the whole selection is removed. Ordinary local baselines are independent of this list. Review every change to this file. Removing a name can remove its hosted listing after sync. Selection never grants public sharing or changes an installed workflow.
 
+**If the selection changes**, run `aptllm check --all --require-workflow` before pushing. Builds with `--reconcile` also catch a hosted input left behind after deleting `aptllm.hosted.json`. The advisory check names the affected steps. Restore the selection if you still want a subset. If you intended to host every local challenge, review the entire list with `aptllm setup --all --reconcile --dry-run` before applying it. The Action still refuses a hosted step without a matching selection.
+
 Hosted import has a repository-wide budget of 256 unique files and 8 MiB, including the selection, manifests, shared lists, fetched inputs and findings. Each fetched file must fit in 1 MiB. In builds with `--public`, `check --all` warns when the hosted selection exceeds this budget. Local checks still run. The setup preview, `check --hosted` and strict workflow checks enforce the estimate, counting each path once. If the estimate fails, reduce the selection or input size. Confirm your committed revision contains the same files. GitHub must return a complete recursive tree. A local check cannot verify that condition, repository permissions or workspace approval.
 
 In builds with `--only` support, pass a comma-separated list of names to `aptllm check --only NAME1,NAME2` or `aptllm baseline --only NAME1,NAME2`. A project can document a standard set that runs without optional datasets. Selected datasets are always checked and `--all` remains strict.
@@ -181,6 +200,20 @@ In CLI 0.6.1 and later, use `aptllm check --all --report-only quality --require-
 Each comparable pair retains both measurements. The JSON `summary` describes valid pairs using the minimum, median, mean and maximum for each side and for the paired differences. Delta means working minus base, including when lower is better. Check `excluded`, guard failures, `changedInputs` and `regressedCriteria` before interpreting a change. A small delta alone cannot establish a reliable improvement. Separate evaluators have different fingerprints and receive no combined verdict or summary.
 
 To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.
+
+## Keep an accepted score
+
+After a merge, remeasure the default branch in a comparable environment. Compare the PR, merge commit and next baseline. Account for any intervening commits. Keep the accepted score and full fingerprint from the reviewed result outside the measured inputs.
+
+For a stable, deterministic metric, run the following in a trusted checkout. Replace NAME, SHA256 and NUMBER with those reviewed values.
+
+```sh
+aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER
+```
+
+This local check stops before execution if the scoring inputs changed. It runs declared validation, measures the working solution and exits unsuccessfully if the development score is worse than the limit. Ties pass. Read `scoreGuard.passed` in the JSON. A guard failure keeps the measured score available for diagnosis. Validation failure withholds the score. Ordinary baselines and existing GitHub workflows are unchanged.
+
+Use the same toolchain, hardware and workload. Verify the commit separately. For noisy workloads, review repeated paired runs before setting a limit. Check secondary metrics and any held-out confirmation separately. A passing score alone cannot establish correctness, authorship or independent reproduction. Keep the limit in reviewed CI configuration if you choose to enforce it in CI.
 
 ## Upgrading from 0.5.0
 
@@ -215,13 +248,21 @@ If there are no challenges yet, first run `aptllm --challenge quality setup solu
 
 Check the revision, benchmark and run attempt in the workspace before rerunning. If a newer commit or pull request head has superseded the run, measure the new revision. Keep the old result tied to the code that produced it. For a benchmark mismatch, compare the fixed inputs and workflow pins. If report storage is full, contact support before sending more results. A recorded score outside the configured limits is a completed report.
 
-The standalone sender in this source tree makes up to three attempts within 65 seconds per challenge for temporary connection or service failures, short rate limits and explicitly pending imports. It requests an identity for the same exact report on each attempt. It stops when a requested delay exceeds 15 seconds or would exhaust the budget. It does not retry an unknown conflict. Keep the whole reporting job within the workflow timeout.
+The standalone sender in this source tree makes up to three attempts within 65 seconds per challenge for temporary connection or service failures, short rate limits and explicitly pending imports. It requests an identity for the same exact report on each attempt. It stops when a requested delay exceeds 15 seconds or would exhaust the budget. It does not retry an unknown conflict.
+
+New multi-challenge workflows send reports in order. The reporting job reserves two minutes each for checkout and Node setup, up to 75 seconds per sender including process cleanup, and one minute for overhead and the summary. The combined sender time rounds up to whole minutes. The job limit ranges from 8 minutes for two challenges to 45 minutes for 32. Single-challenge workflows keep their five-minute limit.
+
+Look for **AptLLM delivery** in the job summary. **Confirmed** means the sender received a matching receipt. Sharing still depends on approval and a designated push. **Pending** includes failed or skipped steps. Check the corresponding measurement, then look for a receipt before rerunning. A cancellation or runner interruption can prevent the summary from running. Existing workflows keep their time limits until you review an update.
 
 ### Update the Action and sender together
 
-Existing repositories keep their reviewed pins until you update the workflow. Check for `--update-pins` in `aptllm setup --help`. For an unchanged workflow generated by v0.11.0, preview the exact diff with `aptllm setup --all --update-pins --dry-run`. Check the source revision in both jobs. Apply it with `aptllm setup --all --update-pins` and review the file before merging. The command preserves manual dispatch, push triggers, hosted selection and public designations. It cannot change workspace approvals. Older senders may show only the HTTP status.
+Check `aptllm setup --help` for `--update-pins` and `--reconcile`. If you added a manifest before upgrading, keep it in place. For a generated workflow, review these two changes separately in the same branch.
 
-If you added build steps, changed permissions or selected different challenges, review the jobs manually. Keep every Action reference and the sender checkout on the same reviewed commit. Use a separate change for any new triggers or reporting designations.
+1. **Update the paired revisions.** Run `aptllm setup --all --update-pins --dry-run`. Check each measurement and the sender checkout, then run `aptllm setup --all --update-pins`. Only these references change. The existing challenge list, runtime, timeout, triggers, permissions, selection and public designations stay intact.
+2. **Review the current catalog.** Run `aptllm setup --all --reconcile --dry-run`. Check added and retired steps, hosted inputs, runtime, reporting timeout and any public updates that would stop. Run `aptllm setup --all --reconcile` to apply. This preserves manual or push triggers. Newly included names report privately. Existing designations survive only for names still included. If you want different designations, preview the [complete list](#publish-from-github) instead.
+3. **Verify before merging.** Run `aptllm check --all --require-workflow`, inspect the Git diff and test the workflow by manual dispatch. A pin update alone cannot fix a stale selection. Neither command changes workspace approval or withdraws earlier results.
+
+For a customized workflow, keep your file. Compare it with `aptllm setup --all --dry-run` and update every measurement reference and the sender checkout to the same reviewed commit. Preserve the separation between evaluation and reporting permissions. Review the hosted inputs on each step, triggers, public names and job time limits before merging.
 
 ## Publish from GitHub
 
