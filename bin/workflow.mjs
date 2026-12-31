@@ -1,5 +1,8 @@
 // Both jobs use the same reviewed Action and reporter revision.
-export const validationPin = "cc618ebb5e8263656eace9076e7e0b882a9be758";
+export const validationPin = "702e478ecb94dbe5c007c91efce08ef37ce7edd9";
+// The previous generator used the same workflow shape. Accept only its
+// complete output, including matching revisions for every measurement.
+const previousPin = "cc618ebb5e8263656eace9076e7e0b882a9be758";
 export function needsValidationAction(spec) {
   return Boolean(
     spec.validate ||
@@ -106,8 +109,12 @@ export function generatedWorkflow(text) {
   const manual = !text.includes("\n  push:\n");
   const hosted = text.includes('\n          hosted: "true"\n');
   const runtime = text.includes("uses: oven-sh/setup-bun@") ? "bun" : "node";
-  if (text === workflowContent(names, [{ evaluate: [runtime] }], manual, hosted, designated))
-    return { names, designated, manual, hosted };
+  const current = workflowContent(names, [{ evaluate: [runtime] }], manual, hosted, designated);
+  const previous = current
+    .replaceAll("uses: aptllm/aptllm-cli@" + validationPin, "uses: aptllm/aptllm-cli@" + previousPin)
+    .replace("          ref: " + validationPin + "\n", "          ref: " + previousPin + "\n");
+  if (text !== current && text !== previous) return;
+  return { names, designated, manual, hosted, current, pin: text === current ? validationPin : previousPin };
 }
 
 // One unified hunk, without shelling out to Git or reading the user's config.
