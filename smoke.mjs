@@ -399,7 +399,7 @@ try {
   assert.match(localHelp, /challenges\/quality\/aptllm.json/);
   assert.match(localHelp, /Edit only `solution\.txt`/);
   assert.match(localHelp, /aptllm --challenge quality baseline/);
-  assert.match(localHelp, /aptllm --challenge quality compare --base HEAD --dry-run/);
+  assert.match(localHelp, /aptllm --challenge quality compare --base HEAD --repeat 3 --progress --dry-run/);
   assert.match(localHelp, /Reject gains that break correctness/);
   assert.equal(readFileSync(file("AGENTS.md"), "utf8"), "Existing instructions");
   assert(!existsSync(file(".github")));

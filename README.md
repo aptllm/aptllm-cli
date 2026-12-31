@@ -169,7 +169,7 @@ With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmar
 
 To follow a report, run `aptllm --challenge NAME guide --expect-benchmark SHA256` with the fingerprint from that report. The text guide keeps it in the next commands and the request you can copy to an agent. If you use v0.13.0, repeat `--expect-benchmark SHA256` yourself on each command. For local discovery, use `guide --json` to inspect the fingerprint and compare it with a trusted reference before adopting it.
 
-Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
+For three pairs, preview `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress --dry-run`. Include `--expect-benchmark SHA256` for a report. Adjust the repeat count to your budget before previewing. Check the changed inputs and whether the solutions are identical. This preview reads local files and Git history. It does not check dataset availability or run tests. Run the project tests and [measure the reviewed plan](#run-the-comparison-you-reviewed).
 
 By default both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
 
@@ -180,9 +180,10 @@ Available in CLI 0.9.0 and later. When one evaluator cannot call both signatures
 Use `--base-evaluator INPUT=PATH` to replace one declared fixed input for the base measurement. INPUT is its staged path. PATH is a trusted file relative to the repository root in your working tree. The CLI reads only the editable solution files from the Git revision. Both sides keep the current command, remaining inputs, scoring rules and limits. Preview first.
 
 ```sh
-aptllm --challenge NAME compare --base HEAD --base-evaluator bench.rs=old-bench.rs --dry-run
-aptllm --challenge NAME compare --base HEAD --base-evaluator bench.rs=old-bench.rs --repeat 3 --progress
+aptllm --challenge NAME compare --base HEAD --base-evaluator bench.rs=old-bench.rs --repeat 3 --progress --dry-run
 ```
+
+Review both fingerprints and the adapter digest. With CLI 0.14.0 or later, [run this plan](#run-the-comparison-you-reviewed). On earlier versions, recheck the base and inputs and remove only `--dry-run` to measure.
 
 The local JSON marks these measurements as `paired-independent`, with `baseBenchmark`, `workingBenchmark` and the adapter digest. `identical` describes only editable files. `changedInputs` compares the working contract to Git. Report both fingerprints and any conversion costs separately. Different evaluators can change the work measured, so the CLI omits deltas and verdicts and rejects `--cases`. Failed guards still fail the command. For a comparable score, use a common evaluator.
 
@@ -216,9 +217,9 @@ To prepare a pull request note locally, run `aptllm --challenge NAME compare --b
 
 ### Run the comparison you reviewed
 
-Add `--dry-run` to any comparison to inspect it without running project code. Review the base commit, editable file hashes, benchmark, warnings and any changed inputs. For a trusted checkout, copy `plan.command` to run the reviewed comparison. In automation, pass `plan.argv` as literal arguments with the executable first and the shell disabled.
+With CLI 0.14.0 or later, choose the base, repeat count and case settings first. Add `--dry-run` to inspect that comparison without running project code. Review the base commit, editable file hashes, benchmark, warnings and any changed inputs. In a trusted checkout, copy `plan.command` if present. For automation or paths without a copyable command, pass `plan.argv` as literal arguments with the executable first and the shell disabled.
 
-The command resolves the base to a commit and includes `--expect-plan`. That fingerprint covers the challenge, manifest, staged files and executable modes, evaluator choices, repeat count and case reporting. If any of them change, the CLI stops before validation or scoring. Preview again and review the change. Progress, JSON and Markdown output can change without affecting the measurements. A completed guarded run includes `planFingerprint`.
+The command resolves the base to a commit and includes `--expect-plan`. That fingerprint covers the challenge, manifest, staged files and executable modes, evaluator choices, repeat count and case reporting. If any of them change, the CLI stops before validation or scoring. Preview again and review the change. Progress, JSON and Markdown output can change without affecting the measurements. In the completed JSON, verify that `planFingerprint` matches `plan.fingerprint` from the preview.
 
 The fingerprint checks local inputs. Review the project, dependencies, hardware and runtime separately. You can still run exploratory comparisons directly.
 
@@ -230,7 +231,7 @@ Use development inputs to explore. When the project declares a separate `confirm
 aptllm --challenge NAME --expect-benchmark SHA256 compare --base REV --confirm --dry-run
 ```
 
-Review the manifest, validation command, evaluator and held-out files. Check that the evaluator really switches inputs. Run `plan.command` from the preview to keep the reviewed edit and rules together.
+Review the manifest, validation command, evaluator and held-out files. Check that the evaluator really switches inputs. Run the [reviewed confirmation plan](#run-the-comparison-you-reviewed) to keep the selected edit and rules together.
 
 To compare several edits against the same rules, `--expect-confirmation` takes just the returned `confirmation.fingerprint`. That fingerprint covers the development benchmark, fixed executable modes, challenge status, timeout, confirmation flag, guard rules and additional inputs. Keep confirmation data separate from the search. Confirmation requires unchanged rules and fixed inputs at the base. A separate base evaluator is incompatible. Both sides use fresh directories for validation and evaluation. Only the confirmation evaluator receives the additional files.
 
