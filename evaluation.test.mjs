@@ -1809,6 +1809,108 @@ test("a pinned contributor command stops before executing changed rules", t=>{
   assert.notEqual(run("baseline","--challenge","default","--expect-benchmark","not-a-pin").status,0);
 });
 
+test("try and setup keep selected editable files out of the fixed input set", (t) => {
+  const { cwd, write, run, ok, commit } = stagedProject(t);
+  mkdirSync(join(cwd, "src"));
+  write("src/extra value.txt", "3");
+  write("src/fixed.txt", "2");
+  write("src/limit.txt", "11");
+  write("score.mjs", `import {readFileSync as read} from "node:fs";
+    const n = name => Number(read(name));
+    console.log(JSON.stringify({score:n("cost.txt")+n("src/extra value.txt")+n("src/fixed.txt")+n("src/limit.txt")}));`);
+  write("test.mjs", `import {readFileSync as read} from "node:fs";
+    if (Number(read("src/extra value.txt"))<2) {
+      console.log('{"rejected":true}'); process.exitCode=1;
+    }`);
+  write("control.txt", "0");
+  commit();
+  const scope = ["--challenge","package"];
+  const inputs = ["cost.txt","min","test.mjs","score.mjs","--command",'["node","score.mjs"]',
+    "--editable","./src/limit.txt","--include","src","--editable","src/extra value.txt",
+    "--validate",'["node","test.mjs"]'];
+  const trial = ok(...scope,"try",...inputs);
+  assert.equal(trial.provisional,true);
+  assert.equal(trial.score,23);
+  assert.equal(trial.validation,"passed");
+  const manifest = join(cwd,"challenges/package/aptllm.json");
+  const preview = run(...scope,"setup",...inputs,"--dry-run");
+  assert.equal(preview.status,0,preview.stderr);
+  assert.match(preview.stdout,/"editable"/);
+  assert.match(preview.stdout,/src\/extra value\.txt/);
+  assert.equal(existsSync(manifest),false);
+  const applied = run(...scope,"setup",...inputs);
+  assert.equal(applied.status,0,applied.stderr);
+  const plan = JSON.parse(readFileSync(manifest));
+  assert.deepEqual(plan.inputs,["test.mjs","score.mjs","src/fixed.txt"]);
+  assert.deepEqual(plan.evaluate,{ command:["node","score.mjs"],editable:["src/limit.txt","src/extra value.txt"] });
+  assert.equal(plan.timeoutMs,30000);
+  const pin = ["--expect-benchmark",trial.benchmark];
+  const checked = ok(...scope,"check",...pin,"--reject-for","src/extra value.txt","control.txt");
+  assert.equal(checked.rejected,1);
+  assert.deepEqual(checked.editable,[plan.solution,...plan.evaluate.editable]);
+  assert.equal(ok(...scope,"baseline",...pin).score,trial.score);
+  assert.equal(run(...scope,"setup",...inputs).status,0);
+  assert.match(readFileSync(join(cwd,".github/aptllm/package.md"),"utf8"),/src\/limit\.txt/);
+  commit();
+  write("src/extra value.txt","2");
+  const result = ok(...scope,"compare",...pin,"--base","HEAD");
+  assert.equal(result.identical,false);
+  assert.equal(result.counts.improved,1);
+  assert.equal(result.pairs[0].delta,-1);
+  write("src/fixed.txt","0");
+  assert.notEqual(run(...scope,"baseline",...pin).status,0);
+});
+
+test("automatic evaluator profiles preserve commands and compiler timeouts with extra editables", t => {
+  const { cwd, write, run, ok }=stagedProject(t);
+  write("part.txt","9");
+  write("benchmark.rs","fn main(){}");
+  const args=["--challenge","pair","setup","cost.txt","benchmark.rs","min","--manifest-only"];
+  const made=run(...args,"--editable","part.txt");
+  assert.equal(made.status,0,made.stderr);
+  const manifest=JSON.parse(readFileSync(join(cwd,"challenges/pair/aptllm.json")));
+  assert.equal(manifest.timeoutMs,120000);
+  assert.deepEqual(manifest.inputs,["benchmark.rs"]);
+  assert.deepEqual(manifest.evaluate.editable,["part.txt"]);
+  assert.equal(manifest.evaluate.command[0],"bash");
+  assert.match(manifest.evaluate.command[2],/rustc/);
+  const trial=ok("try","cost.txt","score.mjs","min","--editable","part.txt");
+  assert.equal(trial.score,7);
+  assert.equal(trial.provisional,true);
+  assert.match(run("try","--help").stdout,/--editable/);
+  assert.match(run("setup","--help").stdout,/--editable/);
+});
+
+test("secondary editables never replace a fixed input, existing manifest or reserved setup output", t => {
+  const { cwd, write, run }=stagedProject(t);
+  write("part.txt","9");
+  write("README.md","Keep this chapter.\n");
+  const before=readFileSync(join(cwd,"aptllm.json"));
+  const common=["--challenge","pair","setup","cost.txt","score.mjs","min"];
+  for (const invalid of [
+    ["--editable","cost.txt"],
+    ["--editable","score.mjs"],
+    ["test.mjs","--editable","test.mjs"],
+    ["--editable","part.txt","--editable","./part.txt"],
+    ["--editable","missing.txt"],
+    ["--editable","../outside"],
+    ["--editable","./README.md"],
+    ["--editable","part.txt","--editable","Part.txt"],
+    [...Array.from({length:16},(_,i)=>["--editable","part"+i+".txt"]).flat()],
+  ]) {
+    const r=run(...common,...invalid);
+    assert.notEqual(r.status,0,invalid.join(" "));
+    assert.equal(existsSync(join(cwd,"challenges/pair/aptllm.json")),false);
+    assert.equal(existsSync(join(cwd,".github")),false);
+    assert.equal(readFileSync(join(cwd,"README.md"),"utf8"),"Keep this chapter.\n");
+  }
+  for (const flags of [[],["--invite-only"],["--all"]])
+    assert.notEqual(run("setup",...flags,"--editable","part.txt").status,0);
+  assert.notEqual(run("setup","cost.txt","score.mjs","min","--editable","part.txt").status,0);
+  assert.notEqual(run("try","cost.txt","score.mjs","min","--editable","score.mjs").status,0);
+  assert.deepEqual(readFileSync(join(cwd,"aptllm.json")),before);
+});
+
 test("an existing command previews its exact invitation with or without the optional workflow", t=>{
   const { cwd, run }=stagedProject(t);
   const args=["--challenge","new","setup","cost.txt","min","test.mjs","score.mjs",

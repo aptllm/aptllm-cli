@@ -564,7 +564,7 @@ var configSchema = z.object({
 });
 // setup
 var usage =
-  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only | --no-workflow] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all --update-pins [--dry-run]\naptllm setup --all --reconcile [--dry-run]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
+  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--editable PATH ...] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only | --no-workflow] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all --update-pins [--dry-run]\naptllm setup --all --reconcile [--dry-run]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--editable PATH ...] [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
 function badge(name) {
   const label = name === "default" ? "Take the challenge" : "Improve " + name;
   const width = label.length * 8 + 96;
@@ -716,7 +716,7 @@ function inspectChallenge(root, raw) {
 }
 // Expand only explicitly selected tracked files. Store literal paths so
 // hosted and offline evaluations hash exactly the same inputs.
-function trackedInputs(root, selectors, solution) {
+function trackedInputs(root, selectors, editable) {
   const files = new Set();
   for (const selector of selectors ?? []) {
     const path = selector.replace(/\/$/, "");
@@ -731,7 +731,7 @@ function trackedInputs(root, selectors, solution) {
       throw Error("--include requires a Git checkout. You can also list individual inputs.");
     if (!result.stdout) throw Error("No tracked files matched " + selector);
     for (const file of result.stdout.split("\0")) {
-      if (!file || file === solution) continue;
+      if (!file || editable.has(file)) continue;
       if (/(?:^|\/)(?:\.env(?:\..*)?|credentials|secrets?)(?:\/|$)|\.(?:key|pem|p12|pfx)$/i.test(file))
         throw Error("Sensitive path in --include. Narrow the selection.");
       checkPath(root, file);
@@ -757,16 +757,21 @@ function proposedChallenge(root, name, positionals, values) {
     catch { throw Error("--validate expects a JSON array of strings beginning with an executable"); }
   }
   const explicit = command ? extra : [evaluator, ...extra];
-  const expanded = trackedInputs(root, values.include, solution);
+  const editable = (values.editable ?? []).map(path => file.parse(path.replace(/^\.\//, "")));
+  if (editable.length > 15) throw Error("Use --editable for up to 15 additional files.");
+  const targets = new Set([solution, ...editable]);
+  const expanded = trackedInputs(root, values.include, targets);
   const inputs = [...explicit, ...expanded.filter(path => !explicit.includes(path))];
   if (inputs.length > 64) throw Error("Selected " + inputs.length + " fixed inputs. Narrow the selection to 64 or fewer.");
+  const runtime = command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator, root);
+  if (editable.length) runtime.evaluate = { command: runtime.evaluate, editable };
   return {
     title: values.title ?? (name === "default" ? "Improve " + solution : name[0].toUpperCase() + name.slice(1).replaceAll("-", " ")),
     metric: values.metric ?? "Score",
     direction, solution, inputs,
     ...(validate && {validate}),
     ...(values.status !== undefined && {status:challengeStatus.parse(values.status)}),
-    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator, root)),
+    ...runtime,
   };
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
@@ -1026,10 +1031,11 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       validate: { type: "string" },
       status: { type: "string" },
       include: { type: "string", multiple: true },
+      editable: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
   });
-  if (values.help) return usageText + "\nUse --no-workflow to add a challenge with a local README badge and guide while leaving CI alone. Use --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
+  if (values.help) return usageText + "\nUse --no-workflow to add a challenge with a local README badge and guide while leaving CI alone. Use --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nRepeat --editable PATH for up to 15 other files contributors may change. --include skips these paths. Keep tests and evaluators fixed.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
   if (values.all) {
     const allowed = values["update-pins"]
       ? ["all", "dry-run", "update-pins"]
@@ -1057,7 +1063,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const [solution] = positionals;
   if (
     positionals.length === 1 ||
-    (!solution && (values.title || values.metric || values.command !== undefined || values.validate !== undefined || values.status !== undefined || values.include))
+    (!solution && (values.title || values.metric || values.command !== undefined || values.validate !== undefined || values.status !== undefined || values.include || values.editable))
   )
     throw Error(usageText);
   const name =
@@ -1577,7 +1583,7 @@ function measure(data, result) {
 
 // main
 var trialUsage =
-  "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
+  "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--editable PATH ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--editable PATH ...] [--include TRACKED_DIR]";
 var help = `aptllm --challenges-dir DIR --challenge NAME check|baseline|compare   Use one local manifest
 aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
@@ -1796,6 +1802,7 @@ async function trial(root, name, args) {
       validate: { type: "string" },
       status: { type: "string" },
       include: { type: "string", multiple: true },
+      editable: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
   });
@@ -1803,7 +1810,7 @@ async function trial(root, name, args) {
     return (
       trialUsage +
       `
-Run trusted code in a temporary directory. Include all fixed files. Use --validate JSON_ARGV and --status open|guard for tests and maintenance targets. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
+Run trusted code in a temporary directory. Include all fixed files. Repeat --editable PATH for up to 15 additional editable files. Use --validate JSON_ARGV and --status open|guard for tests and maintenance targets. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
     );
   const direction = positionals[values.command === undefined ? 2 : 1];
   if (!["min", "max"].includes(direction)) {

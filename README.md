@@ -59,11 +59,20 @@ aptllm setup packages/planner/policy.toml min tools/distance.py data/trips.csv \
 
 `--command` accepts an executable and literal arguments as a JSON array. It replaces extension detection. List each required file explicitly, including the evaluator. Use a tool's own package or working-directory option when needed. The evaluator runs at the root of a temporary copy of the selected files and should print a result like `{"score":123.5}` to stdout. Send diagnostics to stderr. Install dependencies separately. This is trusted code execution.
 
-For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, excludes the solution, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
+For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, skips the selected editable files, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
 
 The array form measures one editable text file up to 256 KiB against up to 64 fixed files of at most 1 MiB each. The manifest and fixed files together must fit in 8 MiB. Paths use letters, digits, underscores, spaces, dots, slashes and hyphens. Symlinks and traversal are rejected. A project that needs a full checkout should retain its native verification alongside this focused benchmark.
 
 ## Multiple editable files and large datasets
+
+Use `--editable PATH` once per additional file a contributor can change. Keep the first solution path and up to 15 additional files in the same order for `try` and `setup`. List the evaluator, tests and other fixed inputs separately. A path cannot be both fixed and editable.
+
+```sh
+aptllm try packages/planner/policy.toml tools/distance.py min data/trips.csv --editable packages/planner/constraints.toml
+aptllm setup packages/planner/policy.toml tools/distance.py min data/trips.csv --editable packages/planner/constraints.toml --dry-run
+```
+
+This example assumes the program reads the inputs from the repository root. Use `--command` to pass literal arguments to an existing program. Review the preview before dropping `--dry-run`. If you already have a manifest, review changes to its `evaluate.editable` list directly. Changing the set of editable files changes the benchmark. Use the [validation checks](#validation-before-measurement) to verify each one.
 
 Use an object for `evaluate` when a package needs its own working directory, several editable files, literal environment settings or a dataset outside Git. Start with a manifest in a local checkout. For example, this package reads a cached three-byte test fixture containing `abc`.
 
