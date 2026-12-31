@@ -1582,6 +1582,7 @@ aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files witho
 aptllm list                            List installed challenges
 aptllm [--challenge NAME] guide [--json]  Print a contributor guide or structured brief without writing files
 aptllm --challenge NAME --expect-benchmark SHA256 check|guide|baseline|compare   Stop on changed rules
+aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER   Check the accepted score
 aptllm inspect-results BASE WORKING --pointer /path --direction min|max  Inspect unverified local JSON reports
 aptllm schema                          Print JSON Schema for aptllm.json
 aptllm try --help                      Run a trusted benchmark before installing files
@@ -2068,6 +2069,30 @@ function inspectResults(root, args) {
     ...difference(base.score,working.score,values.direction),
   };
 }
+function scoreLimit(value) {
+  // Reject overflow, implicit conversions and a nonzero limit that rounds to zero.
+  const limit = Number(value);
+  if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value) ||
+      !Number.isFinite(limit) || (limit === 0 && /[1-9]/.test(value.split(/[eE]/)[0])))
+    throw Error("Provide a finite JSON number for --guard-score.");
+  return limit;
+}
+
+async function guardMeasurement(measurement, limit) {
+  const result = await measurement;
+  if (limit === undefined) return result;
+  if (!Number.isFinite(result?.score) || !["min","max"].includes(result.direction))
+    throw Error("The score guard needs one valid measurement and a direction.");
+  const lower = result.direction === "min";
+  const passed = lower ? result.score <= limit : result.score >= limit;
+  const comparison = lower ? "<=" : ">=";
+  if (!passed) {
+    process.exitCode = 1;
+    console.error("Score guard failed. Expected " + comparison + " " + limit + ", measured " + result.score + ".");
+  }
+  return {...result, scoreGuard:{scope:"development",limit,comparison,passed}};
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const flags = new Map();
@@ -2089,6 +2114,13 @@ async function main() {
   if (expected && (!selected || !/^[a-f0-9]{64}$/.test(expected) ||
       !["check", "baseline", "compare", "guide"].includes(command)))
     throw Error("Use --expect-benchmark with a full lowercase fingerprint, --challenge NAME and check, baseline, compare or guide.");
+  let limit;
+  if (command === "baseline" && args.includes("--guard-score")) {
+    if (!expected || args.length !== 2 || args[0] !== "--guard-score")
+      throw Error("Use baseline --guard-score NUMBER with --challenge NAME and --expect-benchmark SHA256.");
+    limit = scoreLimit(args[1]);
+    args.splice(0);
+  }
   if (selected && !["check","baseline","compare","setup","guide","try"].includes(command))
     throw Error("--challenge does not apply to " + (command ?? "this command"));
   const root = process.cwd();
@@ -2120,7 +2152,7 @@ async function main() {
     const raw = readFileSync(path, "utf8");
     const { config, pin, candidate, fixtures } = inspectChallenge(root, raw);
     requireBenchmark(pin, expected);
-    return evaluate(root, selected, config, pin, command === "check" ? checkMode : command, candidate, fixtures, reject);
+    return guardMeasurement(evaluate(root, selected, config, pin, command === "check" ? checkMode : command, candidate, fixtures, reject),limit);
   }
   if (!command || command === "--help" || command === "-h") return help;
   if (command === "--version")
@@ -2141,6 +2173,10 @@ async function main() {
         "aptllm " + command + " --only NAME,NAME",
         "aptllm " + command + " --group NAME",
       ];
+      if (command === "baseline") usage.push(
+        "aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER",
+        "Exit with an error on a worse development score. Ties pass. Run confirmation separately.",
+      );
       if (command === "check") usage.push(
         "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
         "aptllm check --hosted [--require-workflow] [--validate]",
@@ -2353,13 +2389,13 @@ async function main() {
   }
   const { spec, benchmark, candidate, fixtures } = inspect(name);
   requireBenchmark(benchmark, expected);
-  return evaluate(
+  return guardMeasurement(evaluate(
     root,
     name,
     spec,
     benchmark,
     action ? "action" : command === "check" ? checkMode : "baseline", candidate, fixtures, reject,
-  );
+  ),limit);
 }
 
 // The caller selects a flat cache. A manifest can only request a SHA-256

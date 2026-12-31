@@ -201,6 +201,20 @@ Each comparable pair retains both measurements. The JSON `summary` describes val
 
 To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.
 
+## Keep an accepted score
+
+After a merge, remeasure the default branch in a comparable environment. Compare the PR, merge commit and next baseline. Account for any intervening commits. Keep the accepted score and full fingerprint from the reviewed result outside the measured inputs.
+
+For a stable, deterministic metric, run the following in a trusted checkout. Replace NAME, SHA256 and NUMBER with those reviewed values.
+
+```sh
+aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER
+```
+
+This local check stops before execution if the scoring inputs changed. It runs declared validation, measures the working solution and exits unsuccessfully if the development score is worse than the limit. Ties pass. Read `scoreGuard.passed` in the JSON. A guard failure keeps the measured score available for diagnosis. Validation failure withholds the score. Ordinary baselines and existing GitHub workflows are unchanged.
+
+Use the same toolchain, hardware and workload. Verify the commit separately. For noisy workloads, review repeated paired runs before setting a limit. Check secondary metrics and any held-out confirmation separately. A passing score alone cannot establish correctness, authorship or independent reproduction. Keep the limit in reviewed CI configuration if you choose to enforce it in CI.
+
 ## Upgrading from 0.5.0
 
 For repeated benchmarks with per-metric limits, every seed and the aggregate must pass. These benchmarks get a new fingerprint. Establish a fresh baseline and confirm hosted support before enabling reports. Existing workflow files stay untouched. Preview the new Action and sender pins with `aptllm setup --all --dry-run` and review both pins together.

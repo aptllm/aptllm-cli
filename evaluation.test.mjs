@@ -1607,6 +1607,42 @@ test("a challenge brief describes a bounded tuning task without copying commands
   assert.equal(plan().runners.rust,"use-cli");
 });
 
+test("an accepted score is an optional local check under the exact measured rules", t=>{
+  const {write,spec,save,ok,run} = stagedProject(t);
+  const args = limit => ["--challenge","default","baseline","--expect-benchmark",ok("check").benchmark,"--guard-score",limit];
+  const pin = args("7");
+  assert.deepEqual(ok(...pin).scoreGuard, {scope:"development",limit:7,comparison:"<=",passed:true});
+  write("cost.txt","6");
+  assert.equal(ok(...pin).scoreGuard.passed,true);
+  write("cost.txt","8");
+  const regression = run(...pin);
+  assert.equal(regression.status,1);
+  assert.match(regression.stderr,/score guard failed/i);
+  assert.equal(JSON.parse(regression.stdout).score,8);
+  assert.equal(JSON.parse(regression.stdout).scoreGuard.passed,false);
+  assert.equal(ok("baseline").scoreGuard,undefined);
+  write("cost.txt","2");
+  const invalid = run(...pin);
+  assert.equal(invalid.status,1);
+  assert.match(invalid.stderr,/Validation failed/);
+  assert.equal(invalid.stdout,"");
+  spec.direction="max";
+  save();
+  assert.match(run(...pin).stderr,/benchmark changed/i);
+  write("cost.txt","7");
+  assert.deepEqual(ok(...args("7e0")).scoreGuard, {scope:"development",limit:7,comparison:">=",passed:true});
+  assert.equal(run(...args("7.001")).status,1);
+  assert.equal(ok(...args("-1")).scoreGuard.passed,true);
+  assert.equal(ok(...args("0")).scoreGuard.passed,true);
+  for(const invalid of ["1.2x","NaN","1e309","", "Infinity","0x10","1e-9999","--help"]) {
+    assert.notEqual(run(...args(invalid)).status,0);
+  }
+  assert.notEqual(run(...args("1"),"--guard-score","2").status,0);
+  assert.notEqual(run("baseline","--guard-score","7").status,0);
+  assert.notEqual(run("--challenge","default","baseline","--guard-score","7").status,0);
+  assert.notEqual(run("--challenge","default","check","--guard-score","7").status,0);
+});
+
 test("a pinned contributor command stops before executing changed rules", t=>{
   const { cwd, write, run, ok }=stagedProject(t);
   const hash=ok("check").benchmark;
