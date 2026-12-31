@@ -35,23 +35,25 @@ export function reviewNote(result) {
     "\x60" +
     value.replace(/[\x60|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim() +
     "\x60";
+  const repeatability = counts.varied !== undefined;
+  const label = result.confirmation ? "Confirmation · " + result.confirmation.state :
+    repeatability ? "Repeatability" : "Local comparison";
   const lines = [
-    "### AptLLM · " + literal(challenge) + " · Local comparison",
+    "### AptLLM · " + literal(challenge) + " · " + label,
     "",
     literal(metric) +
       " · " +
       (direction === "min" ? "lower" : "higher") +
       " is better. Both sides used the working evaluator.",
     "",
-    (result.status === "guard" ? counts.held + " held · " : counts.improved + " improved · ") +
-      counts.tied +
-      " tied · " +
-      counts.regressed +
-      " regressed · " +
-      counts.invalid +
-      " invalid",
+    repeatability
+      ? counts.varied + " varied · " + counts.tied + " tied · " + counts.invalid + " invalid"
+      : (result.status === "guard" ? counts.held + " held · " : counts.improved + " improved · ") +
+        counts.tied + " tied · " + counts.regressed + " regressed · " + counts.invalid + " invalid",
     "",
   ];
+  if (result.scope === "development")
+    lines.push("Development only. The project declares a separate confirmation step.", "");
   if (result.status === "guard") lines.push("Regression guard. Preserve the existing floor.", "");
   lines.push("Validation " + result.validation + ".", "");
   for (const warning of result.warnings) lines.push("**Review** " + literal(warning), "");
@@ -64,8 +66,8 @@ export function reviewNote(result) {
     );
   if (result.changedModes?.length)
     lines.push("**Review required.** Editable file permissions changed.", "");
-  else if (result.workingSha256 === result.baseSha256)
-    lines.push("Identical solution bytes. This measures repeatability.", "");
+  else if (result.identical)
+    lines.push("The editable files match the base. Use the revision before your change to measure its effect.", "");
   if (summary.excluded)
     lines.push(
       "**Outside limits.** Invalid pairs are excluded from the summary. Review the failed checks locally.",
@@ -98,6 +100,8 @@ export function reviewNote(result) {
         (summary.valid === 1 ? "pair." : "pairs."),
     );
   for (const [i, p] of pairs.entries()) {
+    const failed = p.guards?.filter(g=>!g.passed).map(g=>literal(g.metric));
+    if (failed?.length) lines.push("", "**Failed confirmation guards in pair " + (i + 1) + "** " + failed.join(", "));
     const misses = p.criteria
       ?.filter((c) => c.verdict === "regressed")
       .map((c) => literal(c.name));
@@ -106,28 +110,26 @@ export function reviewNote(result) {
         "",
         "**Regressed criteria in pair " + (i + 1) + "** " + misses.join(", "),
       );
-    if (p.cases)
-      lines.push(
-        "",
-        "Pair " +
-          (i + 1) +
-          " cases · " +
-          p.cases.improved +
-          " improved · " +
-          p.cases.unchanged +
-          " unchanged · " +
-          p.cases.regressed +
-          " regressed",
-      );
+    if (p.cases) {
+      const c = p.cases;
+      const report = c.varied !== undefined
+        ? c.varied + " varied · " + c.unchanged + " unchanged"
+        : c.improved + " improved · " + c.unchanged + " unchanged · " + c.regressed + " regressed";
+      lines.push("", "Pair " + (i + 1) + " cases · " + report);
+    }
   }
   lines.push(
     "",
     "- Base revision " + literal(result.base),
     "- Benchmark " + literal(result.benchmark),
+    ...(result.planFingerprint ? ["- Reviewed comparison " + literal(result.planFingerprint)] : []),
+    ...(result.confirmation ? ["- Confirmation fingerprint " + literal(result.confirmation.fingerprint)] : []),
     "- Base solution SHA-256 " + literal(result.baseSha256),
     "- Working solution SHA-256 " + literal(result.workingSha256),
     "",
-    "Local evidence only. Review correctness, environment and confirmation separately.",
+    result.confirmation
+      ? "Local confirmation only. Review correctness and environment. Independent reproduction is still needed."
+      : "Local evidence only. Review correctness, environment and confirmation separately.",
   );
   return lines.join("\n");
 }

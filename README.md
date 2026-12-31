@@ -10,17 +10,17 @@ Keep benchmark rules, tests and review decisions in your repository. You need No
 
 ## Challenge format
 
-Version 0.13.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.14.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.13.0
-curl -fsSLO "$release/aptllm-cli-0.13.0.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.14.0
+curl -fsSLO "$release/aptllm-cli-0.14.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.13.0.tgz
+shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.14.0.tgz
 aptllm --version
 ```
 
@@ -59,11 +59,20 @@ aptllm setup packages/planner/policy.toml min tools/distance.py data/trips.csv \
 
 `--command` accepts an executable and literal arguments as a JSON array. It replaces extension detection. List each required file explicitly, including the evaluator. Use a tool's own package or working-directory option when needed. The evaluator runs at the root of a temporary copy of the selected files and should print a result like `{"score":123.5}` to stdout. Send diagnostics to stderr. Install dependencies separately. This is trusted code execution.
 
-For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, excludes the solution, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
+For a Git project, repeat `--include PATH` to expand selected tracked directories or files during `try` or `setup`. The CLI uses current working file contents, skips the selected editable files, and appends sorted, deduplicated paths after explicit inputs. Preview the list and sizes before writing. Files added later require a new review. Plain input lists work without Git.
 
 The array form measures one editable text file up to 256 KiB against up to 64 fixed files of at most 1 MiB each. The manifest and fixed files together must fit in 8 MiB. Paths use letters, digits, underscores, spaces, dots, slashes and hyphens. Symlinks and traversal are rejected. A project that needs a full checkout should retain its native verification alongside this focused benchmark.
 
 ## Multiple editable files and large datasets
+
+Use `--editable PATH` once per additional file a contributor can change. Keep the first solution path and up to 15 additional files in the same order for `try` and `setup`. List the evaluator, tests and other fixed inputs separately. A path cannot be both fixed and editable.
+
+```sh
+aptllm try packages/planner/policy.toml tools/distance.py min data/trips.csv --editable packages/planner/constraints.toml
+aptllm setup packages/planner/policy.toml tools/distance.py min data/trips.csv --editable packages/planner/constraints.toml --dry-run
+```
+
+This example assumes the program reads the inputs from the repository root. Use `--command` to pass literal arguments to an existing program. Review the preview before dropping `--dry-run`. If you already have a manifest, review changes to its `evaluate.editable` list directly. Changing the set of editable files changes the benchmark. Use the [validation checks](#validation-before-measurement) to verify each one.
 
 Use an object for `evaluate` when a package needs its own working directory, several editable files, literal environment settings or a dataset outside Git. Start with a manifest in a local checkout. For example, this package reads a cached three-byte test fixture containing `abc`.
 
@@ -158,6 +167,8 @@ For a structured brief use `aptllm --challenge NAME guide --json`. It describes 
 
 With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
 
+To follow a report, run `aptllm --challenge NAME guide --expect-benchmark SHA256` with the fingerprint from that report. The text guide keeps it in the next commands and the request you can copy to an agent. If you use v0.13.0, repeat `--expect-benchmark SHA256` yourself on each command. For local discovery, use `guide --json` to inspect the fingerprint and compare it with a trusted reference before adopting it.
+
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
 By default both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
@@ -197,9 +208,37 @@ In CLI 0.6.1 and later, use `aptllm check --all --report-only quality --require-
 
 ## Reading repeated comparisons
 
+**Measuring the same solution twice** checks repeatability. When the editable files and their executable flags match, `identical` is true. With one evaluator, an open challenge reports a nonzero difference as `varied`, a match as `tied` and a failed measurement as `invalid`. Check `counts.varied` and the signed deltas. Criteria follow the same rule. With `--cases` the totals are `varied` and `unchanged`. Regression guards still enforce the aggregate and every criterion. To measure a change you already committed, choose the revision before that change as your base.
+
 Each comparable pair retains both measurements. The JSON `summary` describes valid pairs using the minimum, median, mean and maximum for each side and for the paired differences. Delta means working minus base, including when lower is better. Check `excluded`, guard failures, `changedInputs` and `regressedCriteria` before interpreting a change. A small delta alone cannot establish a reliable improvement. Separate evaluators have different fingerprints and receive no combined verdict or summary.
 
 To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.
+
+### Run the comparison you reviewed
+
+Add `--dry-run` to any comparison to inspect it without running project code. Review the base commit, editable file hashes, benchmark, warnings and any changed inputs. For a trusted checkout, copy `plan.command` to run the reviewed comparison. In automation, pass `plan.argv` as literal arguments with the executable first and the shell disabled.
+
+The command resolves the base to a commit and includes `--expect-plan`. That fingerprint covers the challenge, manifest, staged files and executable modes, evaluator choices, repeat count and case reporting. If any of them change, the CLI stops before validation or scoring. Preview again and review the change. Progress, JSON and Markdown output can change without affecting the measurements. A completed guarded run includes `planFingerprint`.
+
+The fingerprint checks local inputs. Review the project, dependencies, hardware and runtime separately. You can still run exploratory comparisons directly.
+
+## Confirm the selected change
+
+Use development inputs to explore. When the project declares a separate `confirmation` step, reserve those inputs for one selected change. In a trusted checkout, replace NAME with the challenge name, SHA256 with the reviewed development fingerprint and REV with the base commit used during development.
+
+```sh
+aptllm --challenge NAME --expect-benchmark SHA256 compare --base REV --confirm --dry-run
+```
+
+Review the manifest, validation command, evaluator and held-out files. Check that the evaluator really switches inputs. Run `plan.command` from the preview to keep the reviewed edit and rules together.
+
+To compare several edits against the same rules, `--expect-confirmation` takes just the returned `confirmation.fingerprint`. That fingerprint covers the development benchmark, fixed executable modes, challenge status, timeout, confirmation flag, guard rules and additional inputs. Keep confirmation data separate from the search. Confirmation requires unchanged rules and fixed inputs at the base. A separate base evaluator is incompatible. Both sides use fresh directories for validation and evaluation. Only the confirmation evaluator receives the additional files.
+
+For an open challenge, each pair must strictly improve and pass every guard. A tie, mixed evidence, a regression or an invalid pair exits unsuccessfully. A challenge marked `guard` can hold its floor without a gain. Inspect `confirmation.state`, `pairs[].guards`, validation, criteria and project tests before sharing. A normal comparison on these challenges says `scope: "development"`. Keep the two scores separate. Confirmation is local and does not update a badge or prove independent reproduction.
+
+### Declare the project check
+
+In `aptllm.json`, set `confirmation.flag` to `--confirm` or `--confirmation`. The CLI appends it as one argument to the evaluator. Optional `confirmation.inputs` lists up to 16 distinct files totaling at most 8 MiB. Each entry in `confirmation.guards` names a unique `metric`, a `direction` of `min` or `max` and an optional nonnegative `tolerance` in the metric's own units. Return a finite value for each guard under the top-level `metrics` object alongside the usual score, criteria or samples. A loss greater than the tolerance fails the pair even when the main score improves. A program that ignores the flag cannot establish a held-out result.
 
 ## Keep an accepted score
 
@@ -478,8 +517,10 @@ Start with a failing test at the production caller. Reproduce the bug, implement
 Declare `"validate": ["python3", "-I", "-B", "tests/contract.py"]` in the manifest. Include the suite and all its dependencies in `inputs`. You can also pass `--validate '["python3","-I","-B","tests/contract.py"]'` to `try` or `setup` when creating a challenge. Use literal arguments. Each test and measurement gets a fresh temporary directory with the same candidate bytes, fixed inputs, profile settings, datasets and per-command timeout. Trusted programs retain normal host access.
 
 1. Run `aptllm check` for static inspection. A declared test is pending. After reviewing the commands, run `aptllm check --validate`. This requires a gate and a passing result. Add `--all` or `--only NAME,NAME` to require gates across a collection.
-2. Before admitting a challenge, commit deliberately wrong replacements for the primary solution in the test suite. Run `aptllm check --reject tests/wrong.txt --reject tests/shortcut.txt`. Use one semantic error and one metric shortcut. The original must pass. Every replacement must exit 1 and print only `{"rejected":true}` on stdout from the validator. Emit this signal exclusively for expected contract failures. A surviving change, generic crash, missing tool or timeout fails the check. Each replacement runs separately without editing the checkout. Repeat this check in project CI whenever the contract changes.
+2. Before admitting a challenge, add deliberately wrong replacements to the test suite. Run `aptllm check --reject tests/wrong.txt --reject tests/shortcut.txt`. Use one semantic error and one shortcut that would look good on the metric. The original must pass. For each expected failure, the validator must exit 1 and print only `{"rejected":true}` on stdout. Send diagnostics to stderr. A surviving change, ambiguous response, generic crash, missing tool or timeout fails the check. Repeat this check in project CI whenever the contract changes.
 3. Run `aptllm compare --base HEAD --repeat 3 --progress`. Every side of every pair must pass validation before scoring. A validation rejection produces a null score, an invalid pair and a nonzero exit. Baseline and Action failures withhold the result. Updating the test command or any fixed input changes the benchmark identity. Review `changedInputs` before claiming an improvement.
+
+**Checking another editable file** · `--reject FILE` replaces the primary solution. If `aptllm check --help` lists `--reject-for`, use `aptllm --challenge NAME check --reject-for src/parser.rs tests/bad-parser.txt` to target a declared editable path. Paths are relative to the repository. Combine the two options up to 16 times for one challenge. Each control runs in a fresh directory and replaces just one file, preserving its executable flag. The checkout and all other inputs stay unchanged. Use distinct UTF-8 replacements up to 256 KiB per file. Identical bytes for the same target count as a duplicate and fail the check.
 
 Use `"status":"guard"` (or `--status guard` in setup) for a regression floor. An unchanged score ties and an improvement holds the floor. A regression in the aggregate or any criterion fails a comparable paired run. Account for variance in the benchmark before declaring a guard. Status defaults to `open` and does not change the benchmark fingerprint.
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync,
@@ -563,7 +564,7 @@ var configSchema = z.object({
 });
 // setup
 var usage =
-  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only | --no-workflow] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all --update-pins [--dry-run]\naptllm setup --all --reconcile [--dry-run]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
+  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--editable PATH ...] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only | --no-workflow] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all --update-pins [--dry-run]\naptllm setup --all --reconcile [--dry-run]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--editable PATH ...] [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
 function badge(name) {
   const label = name === "default" ? "Take the challenge" : "Improve " + name;
   const width = label.length * 8 + 96;
@@ -715,7 +716,7 @@ function inspectChallenge(root, raw) {
 }
 // Expand only explicitly selected tracked files. Store literal paths so
 // hosted and offline evaluations hash exactly the same inputs.
-function trackedInputs(root, selectors, solution) {
+function trackedInputs(root, selectors, editable) {
   const files = new Set();
   for (const selector of selectors ?? []) {
     const path = selector.replace(/\/$/, "");
@@ -730,7 +731,7 @@ function trackedInputs(root, selectors, solution) {
       throw Error("--include requires a Git checkout. You can also list individual inputs.");
     if (!result.stdout) throw Error("No tracked files matched " + selector);
     for (const file of result.stdout.split("\0")) {
-      if (!file || file === solution) continue;
+      if (!file || editable.has(file)) continue;
       if (/(?:^|\/)(?:\.env(?:\..*)?|credentials|secrets?)(?:\/|$)|\.(?:key|pem|p12|pfx)$/i.test(file))
         throw Error("Sensitive path in --include. Narrow the selection.");
       checkPath(root, file);
@@ -756,16 +757,21 @@ function proposedChallenge(root, name, positionals, values) {
     catch { throw Error("--validate expects a JSON array of strings beginning with an executable"); }
   }
   const explicit = command ? extra : [evaluator, ...extra];
-  const expanded = trackedInputs(root, values.include, solution);
+  const editable = (values.editable ?? []).map(path => file.parse(path.replace(/^\.\//, "")));
+  if (editable.length > 15) throw Error("Use --editable for up to 15 additional files.");
+  const targets = new Set([solution, ...editable]);
+  const expanded = trackedInputs(root, values.include, targets);
   const inputs = [...explicit, ...expanded.filter(path => !explicit.includes(path))];
   if (inputs.length > 64) throw Error("Selected " + inputs.length + " fixed inputs. Narrow the selection to 64 or fewer.");
+  const runtime = command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator, root);
+  if (editable.length) runtime.evaluate = { command: runtime.evaluate, editable };
   return {
     title: values.title ?? (name === "default" ? "Improve " + solution : name[0].toUpperCase() + name.slice(1).replaceAll("-", " ")),
     metric: values.metric ?? "Score",
     direction, solution, inputs,
     ...(validate && {validate}),
     ...(values.status !== undefined && {status:challengeStatus.parse(values.status)}),
-    ...(command ? { evaluate: command, timeoutMs: 30000 } : evaluation(evaluator, root)),
+    ...runtime,
   };
 }
 // Reviewed manifests are an explicit allowlist. A newly added evaluator cannot
@@ -1025,10 +1031,11 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       validate: { type: "string" },
       status: { type: "string" },
       include: { type: "string", multiple: true },
+      editable: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
   });
-  if (values.help) return usageText + "\nUse --no-workflow to add a challenge with a local README badge and guide while leaving CI alone. Use --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
+  if (values.help) return usageText + "\nUse --no-workflow to add a challenge with a local README badge and guide while leaving CI alone. Use --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nRepeat --editable PATH for up to 15 other files contributors may change. --include skips these paths. Keep tests and evaluators fixed.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
   if (values.all) {
     const allowed = values["update-pins"]
       ? ["all", "dry-run", "update-pins"]
@@ -1056,7 +1063,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const [solution] = positionals;
   if (
     positionals.length === 1 ||
-    (!solution && (values.title || values.metric || values.command !== undefined || values.validate !== undefined || values.status !== undefined || values.include))
+    (!solution && (values.title || values.metric || values.command !== undefined || values.validate !== undefined || values.status !== undefined || values.include || values.editable))
   )
     throw Error(usageText);
   const name =
@@ -1184,13 +1191,13 @@ function setupRepository(root, selected, args, cli = "aptllm") {
     const brief =
       "\n## Choose the next experiment\n\nBefore claiming an idea, call `aptllm_brief` with the workspace, project, challenge and benchmark from discovery. Compare the cited trials and check current claims. A follow-up is a suggestion to review. When the recommendation includes `claim`, you can use it with `aptllm_claim` after approval.\n\nIf your PR tests a repository idea, copy the recommendation’s `pullRequestMarker` onto its own line in the PR description, for example `AptLLM-Idea: <64-character idea ID>`. This optional declaration links the PR to the idea. A missing link does not mean nobody tried it.\n";
     const withGuide = (firstSteps) => base.replace("## Your first change",
-      () => localGuide(name, config, firstSteps, true) + "\n## Your first change");
+      () => localGuide(name, config, { firstSteps, legacy:true }) + "\n## Your first change");
     const guided = withGuide(true);
     // Recognize the exact guide generated by 0.10.0 without rewriting it.
     const previousGuide = withGuide(false);
     const manifestBrief = challengeBrief(name, config, JSON.parse(raw), candidate, pin);
     const invitation = (firstSteps, details = false) => [
-      local.split("\n")[0], "", localGuide(name, config, firstSteps, false, details && manifestBrief.mode === "tuning") +
+      local.split("\n")[0], "", localGuide(name, config, { firstSteps, tuning:details && manifestBrief.mode === "tuning" }) +
         (details ? briefSummary(manifestBrief) : ""),
       "## Open a pull request", "",
       "Include the base revision, fingerprint, changed inputs, tests, paired measurements and one tradeoff. Follow the repository’s contribution guide. No AptLLM account is required.",
@@ -1576,7 +1583,7 @@ function measure(data, result) {
 
 // main
 var trialUsage =
-  "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR]";
+  "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--editable PATH ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--editable PATH ...] [--include TRACKED_DIR]";
 var help = `aptllm --challenges-dir DIR --challenge NAME check|baseline|compare   Use one local manifest
 aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
@@ -1589,6 +1596,7 @@ aptllm try --help                      Run a trusted benchmark before installing
 aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
 aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm check|baseline --group NAME    Select a group from aptllm.project.json\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
 aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
+aptllm [--challenge NAME] compare --base REV --confirm   Check one selected change on confirmation inputs
 aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
 // Presentation hints live outside the measurement and workflow contracts.
 function projectGuide(root, names, required = false) {
@@ -1662,21 +1670,80 @@ function gridPoint(raw, files) {
   return fits ? { array: Array.isArray(value) } : undefined;
 }
 
+// Confirmation stays local. It has its own identity because development
+// fingerprints do not include the confirmation flag, inputs or guard rules.
+const confirmationSchema = z.strictObject({
+  flag: z.enum(["--confirm", "--confirmation"]),
+  inputs: z.array(file).max(16).default([]),
+  guards: z.array(z.strictObject({
+    metric: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]*$/),
+    direction: z.enum(["min","max"]),
+    tolerance: z.number().nonnegative().default(0),
+  })).default([]),
+});
+function confirmationRule(spec, raw, manifest) {
+  const parsed = confirmationSchema.safeParse(raw.confirmation);
+  if (!parsed.success) return;
+  const {flag, inputs, guards} = parsed.data;
+  const command = Array.isArray(spec.evaluate) ? spec.evaluate : spec.evaluate.command;
+  if (command.some(arg => ["--confirm","--confirmation"].includes(arg))) return;
+  if (new Set(guards.map(g=>g.metric)).size !== guards.length) return;
+  const fixed = [
+    manifest, ...editableFiles(spec), ...spec.inputs, ...(spec.proposalInputs ?? []),
+    ...(spec.sharedList ? [spec.sharedList] : []),
+    ...(spec.evaluate.datasets ?? []).map(item=>item.path),
+  ];
+  const paths = [...fixed,...inputs].map(path=>path.toLowerCase());
+  if (inputs.some((_,i)=>paths.some((p,j)=>{
+    const index = i + fixed.length, here = paths[index];
+    return index !== j && (here === p || p.startsWith(here + "/") || here.startsWith(p + "/"));
+  }))) return;
+  return { flag, inputs, guards };
+}
+function prepareConfirmation(root, spec, rule, pin, fixed) {
+  if (!rule) throw Error("Expected confirmation with a supported flag, distinct inputs and valid guards.");
+  const { flag, inputs, guards } = rule;
+  let total = 0;
+  const fixtures = inputs.map(path=>{
+    const bytes = readInput(root, path, 8388608 - total, "Confirmation inputs exceed 8 MiB");
+    total += bytes.length;
+    return [path,bytes];
+  });
+  const hash = createHash("sha256").update(JSON.stringify([
+    "aptllm-local-confirmation-v1", pin, spec.status ?? "open", spec.timeoutMs, flag, guards,
+    fixed.filter(([,bytes])=>executable.has(bytes)).map(([path])=>path),
+  ]));
+  for (const [path,bytes] of fixtures)
+    hash.update(JSON.stringify([path,bytes.length,executable.has(bytes)])).update(bytes);
+  return { flag, guards, fixtures, fingerprint:hash.digest("hex") };
+}
+function confirmationGuards(confirmation, data) {
+  const entries = confirmation.guards.map(({metric})=>{
+    const metrics = data?.metrics;
+    if (!metrics || !Object.hasOwn(metrics,metric) || !Number.isFinite(metrics[metric]))
+      throw Error("Missing or invalid confirmation guard metric " + metric);
+    return [metric,metrics[metric]];
+  });
+  return Object.fromEntries(entries);
+}
+function compareGuards(guards, a, b) {
+  return guards.map(({metric, direction, tolerance})=>{
+    const base = a[metric], working = b[metric];
+    const loss = direction === "max" ? base-working : working-base;
+    if (!Number.isFinite(loss)) throw Error("Non-finite confirmation guard delta");
+    return {metric, direction, tolerance, base, working, passed:loss <= tolerance};
+  });
+}
+
 // Describe the reviewed manifest shape. This never probes executables, runs
 // project code or includes command arguments, model settings or file contents.
 function challengeBrief(name, spec, raw, candidate, benchmark) {
   const grid = gridPoint(raw, candidate);
   const guard = spec.status === "guard";
-  const confirmation = raw.confirmation;
+  const confirmation = confirmationRule(spec, raw, posix.join(folder(name),"aptllm.json"));
   const guards = confirmation?.guards ?? [];
-  const extra = confirmation?.inputs ?? [];
-  const names = [spec.solution, ...spec.inputs, ...(spec.proposalInputs ?? []), ...(Array.isArray(extra) ? extra : [])];
-  const paired = ["--confirm", "--confirmation"].includes(confirmation?.flag) &&
-    Array.isArray(guards) && guards.every(g => g && typeof g.metric === "string" &&
-      /^[a-zA-Z][a-zA-Z0-9_]*$/.test(g.metric) && ["min","max"].includes(g.direction) &&
-      (g.tolerance === undefined || Number.isFinite(g.tolerance) && g.tolerance >= 0)) &&
-    Array.isArray(extra) && extra.length <= 16 && extra.every(p => file.safeParse(p).success) &&
-    new Set(names.map(p => p.toLowerCase())).size === names.length;
+  const names = [spec.solution, ...spec.inputs, ...(spec.proposalInputs ?? []), ...(confirmation?.inputs ?? [])];
+  const paired = confirmation && new Set(names.map(p => p.toLowerCase())).size === names.length;
   const simple = !guard && !spec.sharedList && Array.isArray(spec.evaluate) && !spec.seeds;
   const bunSearch = simple && (spec.propose || grid) && names.length <= 129;
   const rustSearch = simple && name !== "default" && grid?.array && paired &&
@@ -1693,7 +1760,7 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
     prerequisites:"Static assessment only. Inspect runtime, required files and runner version on a trusted checkout.",
   };
 }
-function briefSummary(b) {
+function briefSummary(b, command) {
   const kind = { paired:"paired search", development:"development only", "use-cli":"use CLI comparisons" };
   return [
     "## Reproduction details", "",
@@ -1703,6 +1770,10 @@ function briefSummary(b) {
     "Manifest compatibility · Bun runner " + kind[b.runners.bun] + " · Rust worker " + kind[b.runners.rust] + ".",
     b.prerequisites,
     "Use the CLI for edited files. Runners use committed files. Verify validation support before starting a campaign.",
+    ...(command && b.confirmation ? [
+      "For one selected change, run `" + command + " compare --base HEAD --confirm --dry-run` to preview the confirmation rules.",
+      "After review, run the preview’s `plan.command` to check the same commit, files and rules. Use the same base revision as your development comparison.",
+    ] : []),
     b.confirmation
       ? "Reserve confirmation for the selected change. Compare both revisions with " + b.confirmation.flag +
         " and check " + (b.confirmation.guards.length ? "guards " + b.confirmation.guards.join(", ") : "the project’s correctness rules") + "."
@@ -1710,14 +1781,16 @@ function briefSummary(b) {
     "",
   ].join("\n");
 }
-function localGuide(name, spec, firstSteps = true, legacy = false, tuning = false) {
-  const command = "aptllm --challenge " + name;
+function localGuide(name, spec, { firstSteps = true, legacy = false, tuning = false, expected, author = false } = {}) {
+  // Only a fingerprint supplied by the caller is an agreed comparison target.
+  const command = "aptllm --challenge " + name + (expected ? " --expect-benchmark " + expected : "");
   const manifest = posix.join(folder(name), "aptllm.json");
   const files = new Intl.ListFormat("en").format(editableFiles(spec).map(file => "`" + file + "`"));
   return [
     spec.status === "guard" ? "## Regression guard · preserve behavior and cost" : "## Compare a local edit · open target",
     "",
     ...(!legacy ? ["[Install the CLI](https://github.com/aptllm/aptllm-cli#install) with Node.js 24 or later. Review the project’s prerequisites.", ""] : []),
+    ...(expected ? ["Matched benchmark fingerprint · `" + expected + "`", ""] : []),
     ...(firstSteps ? [
       "Review `" + manifest + "`. " + (spec.direction === "min" ? "Lower" : "Higher") + " scores are better.",
       "Edit only " + files + (legacy ? "." : " for the measured change.") + " Keep the evaluator and fixed inputs unchanged.",
@@ -1741,6 +1814,9 @@ function localGuide(name, spec, firstSteps = true, legacy = false, tuning = fals
       spec.validate
         ? "Maintainers can use `" + command + " check --validate --reject FILE` for each known bad solution. Test both a semantic error and a proxy shortcut."
         : "Use the project’s own tests to catch incorrect behavior and shortcuts that only improve the benchmark.",
+      ...(author && spec.validate && editableFiles(spec).length > 1 ? [
+        "To test a different editable path, use `" + command + " check --reject-for EDITABLE FILE`. Each control replaces one file at a time.",
+      ] : []),
       "Include regression tests in the pull request. Files outside scoring scope need manual review and can prevent automatic scoring.",
     ]),
     "",
@@ -1750,6 +1826,7 @@ function localGuide(name, spec, firstSteps = true, legacy = false, tuning = fals
     "",
     "> Read the contributor instructions and `" + posix.join(folder(name), "aptllm.json").replaceAll("\\", "/") +
       "`. Explain the objective, editable files, fixed inputs and correctness checks. Inspect the working tree and preserve existing edits. Respect guard status. " +
+      (expected ? "Start every AptLLM check, baseline and comparison with `" + command + "`. Stop if the benchmark changes. " : "") +
       (tuning ? "Agree on a budget. Test one bounded policy change and check confirmation and guard metrics on both revisions. " :
         "Reproduce the problem with a failing test on the shipping path. ") +
       "Within my permissions, run the project tests and compare against the agreed base. Reject gains that break correctness. Report the base revision, solution hashes, benchmark fingerprint, changed inputs, scores, regressions and limitations. Leave the change local for review.",
@@ -1789,6 +1866,7 @@ async function trial(root, name, args) {
       validate: { type: "string" },
       status: { type: "string" },
       include: { type: "string", multiple: true },
+      editable: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
   });
@@ -1796,7 +1874,7 @@ async function trial(root, name, args) {
     return (
       trialUsage +
       `
-Run trusted code in a temporary directory. Include all fixed files. Use --validate JSON_ARGV and --status open|guard for tests and maintenance targets. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
+Run trusted code in a temporary directory. Include all fixed files. Repeat --editable PATH for up to 15 additional editable files. Use --validate JSON_ARGV and --status open|guard for tests and maintenance targets. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
     );
   const direction = positionals[values.command === undefined ? 2 : 1];
   if (!["min", "max"].includes(direction)) {
@@ -1836,7 +1914,7 @@ function caseMap(raw, data) {
   if (fields !== 1 || members !== entries.length) throw Error("Duplicate case keys");
   return new Map(entries);
 }
-function caseSummary(a,b,direction) {
+function caseSummary(a,b,direction,identical) {
   let improved = 0, regressed = 0, unchanged = 0, missing = 0;
   for (const [key,value] of a) {
     if (!b.has(key)) { missing++; continue; }
@@ -1847,16 +1925,56 @@ function caseSummary(a,b,direction) {
   }
   const extra = b.size - (a.size - missing);
   if (missing || extra) throw Error("Case keys differ (" + missing + " missing, " + extra + " extra)");
+  if (identical) return { varied: improved + regressed, unchanged };
   return { improved, regressed, unchanged };
 }
-const compareUsage = "aptllm [--challenge NAME] compare --base REV [--expect-benchmark SHA256] [--base-evaluator INPUT=PATH] [--repeat 1..20] [--cases] [--progress] [--dry-run] [--markdown | --json]";
+// Reuse the bytes staged for measurement. Editing a file after this check
+// cannot change the copy passed to the validator or the evaluator.
+function comparisonPlan({ comparison, manifest, fixed, original, candidate, baseFixtures,
+  pin, basePin, values, repeat, localManifest }) {
+  const { challenge, base, baseSha256, workingSha256, confirmation, baseEvaluator } = comparison;
+  const modes = files => files.map(bytes => executable.has(bytes));
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    "aptllm-local-comparison-v1", challenge, manifest, base, pin, basePin,
+    confirmation?.fingerprint, baseEvaluator, repeat, !!values.cases,
+    baseSha256, modes(original), workingSha256, modes(candidate),
+    fixed.map(([path, bytes]) => [path, executable.has(bytes), createHash("sha256").update(bytes).digest("hex")]),
+    modes(baseFixtures.map(([, bytes]) => bytes)),
+  ])).digest("hex");
+  const argv = [
+    "aptllm", "--challenge", challenge,
+    ...(localManifest ? ["--challenges-dir=" + posix.dirname(posix.dirname(localManifest))] : []),
+    ...(baseEvaluator ? [] : ["--expect-benchmark", pin]),
+    "compare", "--base", base,
+    ...(repeat > 1 ? ["--repeat", String(repeat)] : []),
+    ...(values.cases ? ["--cases"] : []),
+    ...(confirmation ? ["--confirm", "--expect-confirmation", confirmation.fingerprint] : []),
+    ...(baseEvaluator ? ["--base-evaluator=" + baseEvaluator.input + "=" + baseEvaluator.path] : []),
+    ...(values.progress ? ["--progress"] : []),
+    "--expect-plan", fingerprint,
+  ];
+  // Only render a shell command for literal portable words and ordinary spaces.
+  const command = argv.every(word => /^[-A-Za-z0-9_./= ]+$/.test(word))
+    ? argv.map(word => word.includes(" ") ? JSON.stringify(word) : word).join(" ")
+    : undefined;
+  return { fingerprint, argv, command };
+}
+const compareUsage = "aptllm [--challenge NAME] compare --base REV [--expect-plan SHA256] [--expect-benchmark SHA256] [--confirm [--expect-confirmation SHA256]] [--base-evaluator INPUT=PATH] [--repeat 1..20] [--cases] [--progress] [--dry-run] [--markdown | --json]";
 async function compare(root, selected, args, localManifest, expected) {
   const { values } = parseArgs({
     args,
-    options: { json: { type:"boolean" }, "base-evaluator": { type: "string", multiple: true }, cases: { type: "boolean" }, markdown: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
+    options: { json: { type:"boolean" }, confirm: { type:"boolean" }, "expect-confirmation": { type:"string", multiple:true }, "expect-plan": { type:"string", multiple:true }, "base-evaluator": { type: "string", multiple: true }, cases: { type: "boolean" }, markdown: { type: "boolean" }, "dry-run": { type: "boolean" }, base: { type: "string" }, repeat: { type: "string" }, progress: { type: "boolean" }, help: { type: "boolean" } },
   });
-  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Delta is working minus base. JSON is the default. base is the commit SHA, scores are pairs[].base.score and pairs[].working.score. Review counts, warnings, changedInputs and regressedCriteria. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator. Use --markdown for a local review note instead of JSON.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
+  if (values.help) return compareUsage + "\nRun trusted local code using the current benchmark and a local Git solution. Use --confirm only for a selected candidate under the same committed rules. Preview with --dry-run. Review the files and rules, then use plan.command or plan.argv to run the same comparison. --expect-plan checks the commit, staged files, rules, repeats and case settings. --expect-confirmation checks the confirmation rules separately. Every pair must improve and pass guards for an open challenge. Delta is working minus base. Identical editable files measure repeatability. Regression guards still apply. JSON is the default. base is the commit SHA, scores are pairs[].base.score and pairs[].working.score. Review counts, warnings, changedInputs and regressedCriteria. Use --cases for per-pair counts from numeric cases keyed by stable ID. Use --dry-run to inspect solution hashes without executing the evaluator. Use --markdown for a local review note instead of JSON.\nFor a signature change, --base-evaluator INPUT=PATH replaces one declared input on the base side with a trusted local file. Separate fingerprints and raw scores only. Incompatible with --cases.";
   if (values.json && values.markdown) throw Error("Choose --json or --markdown.");
+  const expectedPlan = values["expect-plan"];
+  if (expectedPlan && (expectedPlan.length !== 1 || !/^[a-f0-9]{64}$/.test(expectedPlan[0])))
+    throw Error("Use --expect-plan once with the full lowercase plan fingerprint from --dry-run.");
+  const expectedConfirmation = values["expect-confirmation"];
+  if (expectedConfirmation && (!values.confirm || expectedConfirmation.length !== 1 || !/^[a-f0-9]{64}$/.test(expectedConfirmation[0])))
+    throw Error("Use --expect-confirmation once with --confirm and a full lowercase fingerprint.");
+  if (values.confirm && values["base-evaluator"])
+    throw Error("Confirmation requires the same evaluator on both sides.");
   if (values.markdown && (values["dry-run"] || values["base-evaluator"]))
     throw Error("--markdown requires a measured comparison with the same evaluator");
   const repeat = Number(values.repeat ?? 1);
@@ -1865,7 +1983,8 @@ async function compare(root, selected, args, localManifest, expected) {
   const name = choose(root, selected, "aptllm");
   const manifest = localManifest ?? posix.join(folder(name), "aptllm.json");
   checkPath(root, manifest);
-  const raw = readFileSync(join(root,manifest), "utf8");
+  const manifestBytes = readFileSync(join(root, manifest));
+  const raw = manifestBytes.toString("utf8");
   const { config, pin, candidate, fixtures, declaration } = inspectChallenge(root, raw);
   requireBenchmark(pin, expected);
   if (expected && values["base-evaluator"]) throw Error("A pinned comparison requires the same benchmark for both sides.");
@@ -1879,7 +1998,15 @@ async function compare(root, selected, args, localManifest, expected) {
   }
   const base = git(["rev-parse", "--verify", "--end-of-options", values.base + "^{commit}"],
     "Cannot resolve local base commit. Run from a Git checkout with the requested revision.").toString().trim();
-  const fixed = [[manifest, Buffer.from(raw)], ...(declaration ? [declaration] : []), ...fixtures];
+  const fixed = [[manifest, manifestBytes], ...(declaration ? [declaration] : []), ...fixtures];
+  const descriptor = JSON.parse(raw);
+  if (values.confirm && !Object.hasOwn(descriptor, "confirmation"))
+    throw Error("No confirmation step is declared. Use the project's independent acceptance checks.");
+  const confirmation = values.confirm ? prepareConfirmation(root, config,
+    confirmationRule(config, descriptor, manifest), pin, fixtures) : undefined;
+  if (expectedConfirmation && expectedConfirmation[0] !== confirmation.fingerprint)
+    throw Error("Confirmation changed. Review the reference and confirmation plan before measuring.");
+  if (confirmation) fixed.push(...confirmation.fixtures);
   const tree = git(["ls-tree", "-z", base, "--", ...editableFiles(config), ...fixed.map(([path]) => path)],
     "Cannot inspect base files").toString().split("\0");
   const blobs = new Map();
@@ -1903,8 +2030,11 @@ async function compare(root, selected, args, localManifest, expected) {
     const id = createHash(base.length === 64 ? "sha256" : "sha1")
       .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
     return blobs.get(path) !== id ||
-      (config.inputs.includes(path) && executableAtBase.has(path) !== executable.has(bytes));
+      ((config.inputs.includes(path) || confirmation?.fixtures.some(([name])=>path === name)) &&
+        executableAtBase.has(path) !== executable.has(bytes));
   }).map(([path]) => path);
+  if (confirmation && changedInputs.length)
+    throw Error("Confirmation requires the same manifest and fixed inputs at the base. Review the benchmark and selected revision.");
   const overrides = values["base-evaluator"];
   let baseFixtures = fixtures, basePin = pin, adapter;
   if (overrides) {
@@ -1942,6 +2072,11 @@ async function compare(root, selected, args, localManifest, expected) {
   const guard = config.status === "guard";
   const comparison = {
     challenge: name, changedInputs, warnings,
+    ...(Object.hasOwn(descriptor,"confirmation") && {scope:confirmation ? "confirmation" : "development"}),
+    ...(confirmation && {confirmation:{
+      fingerprint:confirmation.fingerprint, flag:confirmation.flag,
+      guards:confirmation.guards, inputCount:confirmation.fixtures.length, state:"pending",
+    }}),
     status:config.status ?? "open", validation: config.validate ? "pending" : "undeclared",
     ...(adapter ? { evaluatorMode: "paired-independent", baseEvaluator: adapter,
       baseBenchmark: basePin, workingBenchmark: pin } : { benchmark: pin, evaluator: "working tree" }),
@@ -1954,16 +2089,27 @@ async function compare(root, selected, args, localManifest, expected) {
     executableAtBase.has(path) !== executable.has(candidate[i]));
   if (changedModes.length) comparison.changedModes = changedModes;
   const identical = comparison.baseSha256 === comparison.workingSha256 && !changedModes.length;
-  if (values["dry-run"]) return { ...comparison, identical, dryRun: true };
+  comparison.identical = identical;
+  if (values["dry-run"] || expectedPlan) {
+    const plan = comparisonPlan({ comparison, manifest, fixed, original, candidate, baseFixtures,
+      pin, basePin, values, repeat, localManifest });
+    if (expectedPlan && expectedPlan[0] !== plan.fingerprint)
+      throw Error("Comparison plan changed. Review the base, files and settings with --dry-run before measuring.");
+    if (values["dry-run"]) return { ...comparison, dryRun: true, plan };
+    comparison.planFingerprint = plan.fingerprint;
+  }
+  // A strict guard still checks its floor. Without a change to the editable
+  // files or modes, a numeric difference alone cannot credit a contributor.
+  const repeatability = identical && !guard && !adapter;
   if (identical && values.progress && !adapter)
     console.error("Editable files match the base. Measuring repeatability only.");
-  const run = (label, bytes) => values.cases
-    ? evaluate(root, name, config, pin, "cases", bytes, fixtures)
-    : label === "base" ? evaluate(root, name, config, basePin, "compare", bytes, baseFixtures)
-    : evaluate(root, name, config, pin, "compare", bytes, fixtures);
+  const run = (label, bytes) => evaluate(root, name, config,
+    label === "base" ? basePin : pin, values.cases ? "cases" : "compare", bytes,
+    label === "base" ? baseFixtures : fixtures, [], confirmation);
   const pairs = [];
   const counts = { improved: 0, tied: 0, regressed: 0, invalid: 0 };
   if (guard) counts.held = 0;
+  if (repeatability) counts.varied = 0;
   for (let i = 0; i < repeat; i++) {
     async function side(label, bytes) {
       const start = performance.now();
@@ -1993,18 +2139,23 @@ async function compare(root, selected, args, localManifest, expected) {
       pairs.push({ base: a, working: b });
       continue;
     }
-    const cases = values.cases && a.caseValues && b.caseValues ? caseSummary(a.caseValues, b.caseValues, config.direction) : undefined;
+    const cases = values.cases && a.caseValues && b.caseValues ? caseSummary(a.caseValues, b.caseValues, config.direction, identical) : undefined;
     delete a.caseValues;
     delete b.caseValues;
-    const result = difference(a.score, b.score, config.direction);
+    const result = difference(a.score, b.score, config.direction, repeatability);
+    const guards = confirmation && result.verdict !== "invalid"
+      ? compareGuards(confirmation.guards, a.guardValues, b.guardValues) : undefined;
+    delete a.guardValues;
+    delete b.guardValues;
+    if (guards?.some(g=>!g.passed)) result.verdict = "regressed";
     if (guard && result.verdict === "improved") result.verdict = "held";
     counts[result.verdict]++;
     const criteria = a.metrics && b.metrics ? config.criteria?.map(({ name, direction }) => ({
-      name, direction, ...difference(a.metrics[name], b.metrics[name], direction),
+      name, direction, ...difference(a.metrics[name], b.metrics[name], direction, repeatability),
     })) : undefined;
     if (guard && (result.verdict === "regressed" || criteria?.some(c => c.verdict === "regressed")))
       process.exitCode = 1;
-    pairs.push({ base: a, working: b, ...result, criteria, cases });
+    pairs.push({ base: a, working: b, ...result, criteria, cases, guards });
   }
   if (config.validate) comparison.validation = pairs.some(p =>
     p.base.validation !== "passed" || p.working.validation !== "passed") ? "failed" : "passed";
@@ -2017,6 +2168,15 @@ async function compare(root, selected, args, localManifest, expected) {
     if (names?.length) {
       regressedCriteria.push({ pair: index + 1, names });
       console.error("Pair " + (index + 1) + ". Review regressions in " + names.join(", ") + ".");
+    }
+  }
+  if (confirmation) {
+    const state = counts.invalid ? "invalid" : counts.regressed || (guard && regressedCriteria.length) ? "regression" :
+      guard ? "held" : counts.improved === repeat ? "passed" : counts.tied === repeat ? "tie" : "inconclusive";
+    comparison.confirmation.state = state;
+    if (state !== "passed" && state !== "held") {
+      process.exitCode = 1;
+      console.error("Confirmation " + state + ". No confirmed improvement.");
     }
   }
   const result = { ...comparison, counts, summary: summarize(pairs), pairs, regressedCriteria };
@@ -2036,10 +2196,11 @@ function selectedScore(data, selection) {
     throw Error("Expected a finite numeric report value after scaling");
   return value * selection.scale;
 }
-function difference(a, b, direction) {
+function difference(a, b, direction, repeatability = false) {
   if (a === null || b === null) return { delta: null, verdict: "invalid" };
   const delta = b - a;
   if (!Number.isFinite(delta)) throw Error("Non-finite comparison delta");
+  if (repeatability && delta !== 0) return { delta, verdict: "varied" };
   const better = direction === "min" ? delta < 0 : delta > 0;
   return { delta, verdict: delta === 0 ? "tied" : better ? "improved" : "regressed" };
 }
@@ -2131,12 +2292,14 @@ async function main() {
       if (args[i] === "--validate") {
         validate = true;
         args.splice(i, 1);
-      } else if (args[i] === "--reject") {
-        const path = args[i+1];
-        if (!path || path.startsWith("-") || reject.length >= 16)
-          throw Error("Use --reject FILE up to 16 times for one challenge.");
-        reject.push(file.parse(path));
-        args.splice(i, 2);
+      } else if (args[i] === "--reject" || args[i] === "--reject-for") {
+        const specific = args[i] === "--reject-for";
+        const target = specific ? args[i + 1] : undefined;
+        const path = args[i + (specific ? 2 : 1)];
+        if (!path || path.startsWith("-") || (specific && (!target || target.startsWith("-"))) || reject.length >= 16)
+          throw Error("Use --reject FILE or --reject-for EDITABLE FILE up to 16 times for one challenge.");
+        reject.push({target: specific ? file.parse(target) : undefined, path: file.parse(path)});
+        args.splice(i, specific ? 3 : 2);
       } else i++;
     }
   }
@@ -2160,7 +2323,12 @@ async function main() {
       readFileSync(new URL("../package.json", import.meta.url), "utf8"),
     ).version;
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
-    if (command === "guide") return "aptllm [--challenge NAME] guide [--json]\nPrint local instructions or a structured challenge brief without executing repository code.";
+    if (command === "guide") return [
+      "aptllm [--challenge NAME] guide [--json]",
+      "aptllm --challenge NAME guide --expect-benchmark SHA256 [--json]",
+      "Print local instructions or a structured challenge brief without executing repository code.",
+      "The text guide keeps the supplied fingerprint in follow-up commands.",
+    ].join("\n");
     if (command === "scan") return "aptllm scan [PATH] [--include-ignored]\nFind manifests, benchmarks and possible improvements.";
     if (command === "schema") return "aptllm schema\nPrint the JSON Schema for aptllm.json.";
     if (command === "inspect-results") return "aptllm inspect-results BASE WORKING --pointer PATH --scale NUMBER --unit UNIT --direction min|max";
@@ -2176,8 +2344,9 @@ async function main() {
       if (command === "check") usage.push(
         "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
         "aptllm check --hosted [--require-workflow] [--validate]",
-        "aptllm [--challenge NAME] check --validate [--reject FILE ...]",
+        "aptllm [--challenge NAME] check --validate [--reject FILE ...] [--reject-for EDITABLE FILE ...]",
         "Checks are static by default. --validate requires and runs trusted tests. --reject tests a known bad replacement for the primary solution after a passing control.",
+        "--reject-for targets one declared editable path. Use up to 16 distinct replacements across both options. Each expected failure must exit 1 and print only {\"rejected\":true}.",
         "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
       );
       else usage.push(
@@ -2189,7 +2358,10 @@ async function main() {
     }
   }
   if (command === "schema" && !args.length && !selected) {
-    const schema = z.toJSONSchema(configSchema, { io: "input" });
+    // Describe optional confirmation without requiring development commands
+    // to parse or stage a project's separate confirmation data.
+    const authoring = configSchema.extend({ confirmation: confirmationSchema.optional() });
+    const schema = z.toJSONSchema(authoring, { io: "input" });
     schema.title = "AptLLM challenge";
     schema.description = "Paths are relative to the repository root. Run aptllm check for file and scoring constraints.";
     Object.assign(schema.properties.solution, {
@@ -2201,6 +2373,11 @@ async function main() {
     const [literal, shared] = schema.properties.inputs.anyOf;
     literal.uniqueItems = true;
     shared.properties.extra.uniqueItems = true;
+    const step = schema.properties.confirmation;
+    step.description = "Use compare --confirm for a selected change. Review both revisions with the same rules.";
+    step.properties.inputs.uniqueItems = true;
+    step.properties.inputs.description = "Separate files for confirmation scoring only. Keep paths distinct from other inputs and editable files.";
+    step.properties.guards.description = "Use a distinct metric name for each guard. Tolerance is the largest permitted loss in the metric’s units.";
     schema.properties.evaluate.description = "Literal argv or a staged execution profile. Command prints a JSON result.";
     schema.properties.validate.description = "Literal test argv. Each candidate must pass in a fresh stage before measurement.";
     schema.properties.status.description = "Open targets invite improvements. Guards check for regressions.";
@@ -2319,7 +2496,7 @@ async function main() {
         console.error("Skipped workflow check:", error.message);
       }
     }
-    if (reject.length) throw Error("--reject requires one challenge");
+    if (reject.length) throw Error("--reject and --reject-for require one challenge");
     if (validate && plans.some(p => !p.spec.validate))
       throw Error("All selected challenges must declare a validate command.");
     if (checkAll) {
@@ -2363,7 +2540,8 @@ async function main() {
     requireBenchmark(benchmark, expected);
     const brief = challengeBrief(name, spec, JSON.parse(raw), candidate, benchmark);
     if (guideJSON) return brief;
-    const guidance = localGuide(name,spec,true,false,brief.mode === "tuning") + briefSummary(brief);
+    const guidance = localGuide(name, spec, { tuning:brief.mode === "tuning", expected, author:true }) + briefSummary(brief,
+      "aptllm --challenge " + name + (expected ? " --expect-benchmark " + expected : ""));
     if (name !== project.starter && !project.challenges?.[name]) return guidance;
     const details = orientation(root, name, project);
     return [
@@ -2460,21 +2638,46 @@ async function executeProfile(spec, env, candidate, fixtures, command) {
   }
 }
 
-// A mutation must be rejected for an expected reason. A syntax error, a
-// missing command and an interrupted test must never qualify a benchmark.
-async function mutationControls(root, spec, env, candidate, fixtures, paths) {
-  for (const path of paths) {
+// Read the entire plan before any validator runs. The same bytes can test
+// different destinations, but copies for the same destination count once.
+function mutationPlan(root, spec, candidate, controls) {
+  const editable = editableFiles(spec);
+  const plan = [];
+  for (const { target = spec.solution, path } of controls) {
+    const index = editable.indexOf(target);
+    if (index < 0) throw Error("Choose a declared editable file for --reject-for. Check " + target);
     const bytes = readInput(root, path, 262144, "Mutation exceeds 256 KiB");
-    if (bytes.includes(0) || bytes.equals(candidate[0]))
-      throw Error("Use a different text solution for --reject");
-    if (executable.has(candidate[0])) executable.add(bytes);
+    if (bytes.includes(0) || !isUtf8(bytes) || bytes.equals(candidate[index]))
+      throw Error("Use a different UTF-8 text solution for " + target);
+    if (plan.some(x => x.index === index && x.bytes.equals(bytes)))
+      throw Error("Duplicate mutation for " + target + ". Choose a different replacement.");
+    if (executable.has(candidate[index])) executable.add(bytes);
     else executable.delete(bytes);
-    const result = await executeProfile(spec, env, [bytes, ...candidate.slice(1)], fixtures, spec.validate);
-    if (result.status === 0) throw Error("Mutation survived validation: " + path);
-    let signal;
-    try { signal = JSON.parse(result.stdout); } catch {}
-    if (result.status !== 1 || signal?.rejected !== true)
-      throw Error('Expected explicit rejection for ' + path + ' with exit 1 and {"rejected":true} on stdout.');
+    plan.push({target, path, index, bytes});
+  }
+  return plan;
+}
+
+// A validator must emit one field with the boolean true. JSON.parse drops
+// duplicate keys. The exact marker has only one colon, even with escaped keys.
+function explicitRejection({status, stdout}) {
+  if (status !== 1 || stdout.indexOf(":") !== stdout.lastIndexOf(":")) return false;
+  try {
+    const signal = JSON.parse(stdout);
+    return signal?.rejected === true && Object.hasOwn(signal, "rejected");
+  } catch {
+    return false;
+  }
+}
+
+async function mutationControls(spec, env, candidate, fixtures, plan) {
+  for (const { target, path, index, bytes } of plan) {
+    const changed = candidate.with(index, bytes);
+    const result = await executeProfile(spec, env, changed, fixtures, spec.validate);
+    const description = path + " replacing " + target;
+    if (result.status === 0) throw Error("Mutation survived validation. Check " + description);
+    if (!explicitRejection(result))
+      throw Error('Expected explicit rejection for ' + description + ' with exit 1 and only {"rejected":true} on stdout.');
   }
 }
 function localReceipt(spec, data) {
@@ -2489,7 +2692,7 @@ function localReceipt(spec, data) {
   } catch {}
   throw Error("Expected receipt as a JSON object encoded in a string up to 256 KiB with a matching schema if present.");
 }
-async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, reject = []) {
+async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, reject = [], confirmation) {
   const info = {
     challenge: name,
     status: spec.status ?? "open",
@@ -2540,6 +2743,7 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
   ])
     if (process.env[key]) env[key] = process.env[key];
   if (spec.validate) {
+    const controls = reject.length ? mutationPlan(root, spec, candidate, reject) : [];
     let gate;
     try {
       gate = await executeProfile(spec, env, candidate, fixtures, spec.validate);
@@ -2558,13 +2762,18 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
     }
     info.validation = "passed";
     if (mode === "validate") {
-      await mutationControls(root, spec, env, candidate, fixtures, reject);
+      await mutationControls(spec, env, candidate, fixtures, controls);
       return { ...info, rejected:reject.length };
     }
   }
   let child;
   try {
-    child = await executeProfile(spec, env, candidate, fixtures);
+    // Only the selected measurement receives held-out inputs. Validation
+    // always uses the original command and development inputs in a fresh stage.
+    const argv = Array.isArray(spec.evaluate) ? spec.evaluate : spec.evaluate.command;
+    child = confirmation
+      ? await executeProfile(spec, env, candidate, [...fixtures, ...confirmation.fixtures], [...argv, confirmation.flag])
+      : await executeProfile(spec, env, candidate, fixtures);
     if (child.status !== 0) {
       const details = diagnostic(child.stderr);
       // Bash starts successfully even when the generated build command is missing.
@@ -2579,6 +2788,8 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
       throw Error(details + hint);
     }
   } catch (error) {
+    if (confirmation)
+      throw Error("Confirmation evaluator failed. Check the declared flag, inputs and runtime locally.");
     if (mode === "cases") throw Error("Case evaluation failed. Review the evaluator locally.");
     if (action) throw Error("Evaluator failed. Run aptllm baseline locally to diagnose.");
     throw error;
@@ -2586,6 +2797,13 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
   let data;
   try { data = JSON.parse(child.stdout); }
   catch { throw Error("Expected only JSON on evaluator stdout"); }
+  const guardValues = confirmation ? confirmationGuards(confirmation, data) : undefined;
+  // Guard-only metrics do not enter a composite. Keep the ordinary exact
+  // metric-set check for undeclared values and missing scoring criteria.
+  if (confirmation && spec.criteria && !spec.seeds && data?.metrics) {
+    for (const {metric} of confirmation.guards)
+      if (!spec.criteria.some(c=>c.name===metric)) delete data.metrics[metric];
+  }
   const receipt = localReceipt(spec, data);
   const caseValues = mode === "cases" ? caseMap(child.stdout, data) : undefined;
   if (spec.evaluate.result) data = {score:selectedScore(data,spec.evaluate.result)};
@@ -2599,7 +2817,8 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
     throw Error("Result exceeds report limit");
   const outcome = { ...measure(spec, result) };
   if (spec.validate) outcome.validation = "passed";
-  if (receipt && !action && mode !== "cases") outcome.receipt = receipt;
+  if (receipt && !action && !confirmation && mode !== "cases") outcome.receipt = receipt;
+  if (guardValues) outcome.guardValues = guardValues;
   if (caseValues) return { ...outcome, caseValues };
   if (mode === "compare") return outcome;
   if (outcome.score === null) throw Error(outcome.error);

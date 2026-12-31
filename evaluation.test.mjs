@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   writeFileSync,
@@ -399,7 +400,126 @@ test("mutation controls require explicit rejection, catch survivors and ignore c
   assert.notEqual(run("check", "--reject", "../outside").status, 0);
   assert.equal(readFileSync(join(cwd, "cost.txt"), "utf8"), "7");
   write("cost.txt", "1");
-  assert.match(run("check", "--reject", "wrong").stderr, /validation failed/i);
+  // Use a distinct mutation so this specifically exercises the failing control.
+  assert.match(run("check", "--reject", "slow").stderr, /validation failed.*withheld/i);
+});
+
+test("mutation checks require one unambiguous contract signal", (t) => {
+  const { run, ok, write } = stagedProject(t);
+  write("wrong","1");
+  function signal(text) {
+    write("test.mjs",`import fs from "node:fs";
+      if (fs.readFileSync("cost.txt","utf8") === "1") {
+        console.log(` + JSON.stringify(text) + `);
+        process.exitCode=1;
+      }`);
+  }
+  for (const text of ['{"rejected":false,"rejected":true}',
+                       '{"rejected":false,"\\u0072ejected":true}',
+                       '{"rejected":true,"reason":"unrelated exception"}',
+                       '{"rejected":true} {"rejected":true}', '{"rejected":1}']) {
+    signal(text);
+    const result = run("check","--reject","wrong");
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/explicit rejection/);
+    assert.doesNotMatch(result.stderr,/unrelated exception/);
+    assert.equal(result.stdout,"");
+  }
+  for (const text of [' { "rejected" : true } \n','{"\\u0072ejected":true}']) {
+    signal(text);
+    assert.equal(ok("check","--reject","wrong").rejected,1);
+  }
+});
+
+test("mutation checks do not count copies of the same control twice", (t) => {
+  const { run, write } = stagedProject(t);
+  write("wrong","1");
+  write("copy","1");
+  for (const path of ["wrong","copy"]) {
+    const result = run("check","--reject","wrong","--reject",path);
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/duplicate.*cost\.txt/i);
+    assert.equal(result.stdout,"");
+  }
+});
+
+test("mutation checks can target any editable file with all others held fixed", (t) => {
+  const { cwd, run, ok, write, spec, save } = stagedProject(t);
+  const target = "second file.txt";
+  write(target,"8");
+  write("incorrect","1");
+  write("survives","5");
+  write("same","8");
+  write("test.mjs",`import fs from "node:fs";
+    const x=fs.readFileSync("cost.txt","utf8"), y=fs.readFileSync("second file.txt","utf8");
+    if (x!=="7" && y!=="8") process.exit(2);
+    if (x==="1" || y==="1") { console.log('{"rejected":true}'); process.exitCode=1; }
+    fs.writeFileSync("second file.txt","0");`);
+  write("score.mjs",'throw Error("must not measure during author checks")');
+  spec.evaluate={ command:["node","score.mjs"], editable:[target] };
+  save();
+  const pin=ok("check").benchmark;
+  const verified=ok("--challenge","default","check","--expect-benchmark",pin,"--reject","incorrect","--reject-for",target,"incorrect");
+  assert.equal(verified.rejected,2);
+  assert.equal(verified.validation,"passed");
+  assert.equal(verified.benchmark,pin);
+  assert.equal(ok("check").benchmark,pin);
+  assert.match(run("check","--reject-for",target,"survives").stderr,/survived.*second file\.txt/i);
+  assert.match(run("check","--reject-for",target,"same").stderr,/different.*second file\.txt/i);
+  assert.match(run("check","--reject","incorrect","--reject-for","cost.txt","incorrect").stderr,/duplicate/i);
+  assert.equal(readFileSync(join(cwd,target),"utf8"),"8");
+  assert.equal(readFileSync(join(cwd,"cost.txt"),"utf8"),"7");
+  assert.match(run("check","--help").stdout,/--reject-for EDITABLE FILE/);
+  const hint=run("guide","--challenge","default","--expect-benchmark",pin);
+  assert.equal(hint.status,0,hint.stderr);
+  assert.ok(hint.stdout.includes("--expect-benchmark " + pin + " check --reject-for EDITABLE FILE"));
+});
+
+test("mutation checks inherit the target executable flag", {skip: process.platform==="win32"}, (t) => {
+  const { cwd, write, ok, spec, save } = stagedProject(t);
+  write("script","run");
+  write("wrong","bad");
+  write("test.mjs",`import fs from "node:fs";
+    if (!(fs.statSync("script").mode & 0o100) || (fs.statSync("cost.txt").mode & 0o100))
+      throw Error("Permissions changed");
+    if (["script","cost.txt"].some(f=>fs.readFileSync(f,"utf8")==="bad")) {
+      console.log('{"rejected":true}'); process.exitCode=1;
+    }`);
+  spec.evaluate={command:["node","score.mjs"],editable:["script"]};
+  save();
+  chmodSync(join(cwd,"script"),0o700);
+  chmodSync(join(cwd,"wrong"),0o600);
+  assert.equal(ok("check","--reject-for","script","wrong").rejected,1);
+  chmodSync(join(cwd,"wrong"),0o700);
+  assert.equal(ok("check","--reject","wrong").rejected,1);
+});
+
+test("mutation plans reject bad targets and malformed replacements before running any test", (t) => {
+  const { cwd, write, run } = stagedProject(t);
+  write("invalid-utf8", Buffer.from([255]));
+  write("wrong","1");
+  const flag = join(cwd,"ran");
+  write("test.mjs",`import fs from "node:fs";fs.writeFileSync(`+JSON.stringify(flag)+`,"ran");`);
+  for (const args of [
+    ["--reject","invalid-utf8"],
+    ["--reject","wrong","--reject","wrong"],
+    ["--reject-for","test.mjs","wrong"],
+    ["--reject-for","unknown","wrong"],
+    ["--reject-for","cost.txt","../outside"],
+    ["--reject-for","../outside","wrong"],
+    ["--reject-for","cost.txt","missing"],
+    ["--reject-for","cost.txt","--validate"],
+    ["--reject-for","cost.txt"],
+    ["--reject-for"],
+    ["--all","--reject-for","cost.txt","wrong"],
+    ["--challenge","default","--expect-benchmark","d".repeat(64),"--reject-for","cost.txt","wrong"],
+    [...Array(16).fill(["--reject","wrong"]).flat(),"--reject-for","cost.txt","wrong"],
+  ]) {
+    const result = run("check",...args);
+    assert.notEqual(result.status,0,args.join(" "));
+    assert.equal(result.stdout,"");
+    assert.equal(existsSync(flag),false,args.join(" "));
+  }
 });
 
 test("first guide shows editable paths and safe first steps before any code runs", (t) => {
@@ -1643,6 +1763,29 @@ test("an accepted score is an optional local check under the exact measured rule
   assert.notEqual(run("--challenge","default","check","--guard-score","7").status,0);
 });
 
+test("a reviewed guide keeps the expected benchmark in every next step and the agent request", t => {
+  const { run, ok } = stagedProject(t);
+  const hash = ok("check").benchmark;
+  const prefix = "aptllm --challenge default --expect-benchmark " + hash;
+  const guide = run("--challenge", "default", "guide", "--expect-benchmark=" + hash);
+  assert.equal(guide.status, 0, guide.stderr);
+  for (const step of ["check`", "check --validate`", "check --validate --reject FILE",
+                      "baseline", "compare --base HEAD --dry-run", "compare --base HEAD --repeat 3 --progress"]) {
+    assert.ok(guide.stdout.includes(prefix + " " + step), step);
+  }
+  assert.doesNotMatch(guide.stdout, /aptllm --challenge default (?!--expect-benchmark )/);
+  const handoff = guide.stdout.split("\n").find(line => line.startsWith("> Read "));
+  assert.ok(handoff.includes(prefix));
+  assert.match(handoff, /stop if the benchmark changes/i);
+  const discovery = run("guide");
+  assert.equal(discovery.status, 0, discovery.stderr);
+  assert.ok(guide.stdout.includes("Matched benchmark fingerprint · `" + hash + "`"));
+  assert.equal(discovery.stdout, run("--challenge", "default", "guide").stdout);
+  assert.ok(!discovery.stdout.includes(hash));
+  assert.doesNotMatch(discovery.stdout, /--expect-benchmark/);
+  assert.deepEqual(ok(...prefix.split(" ").slice(1), "guide", "--json"), ok("guide", "--json"));
+});
+
 test("a pinned contributor command stops before executing changed rules", t=>{
   const { cwd, write, run, ok }=stagedProject(t);
   const hash=ok("check").benchmark;
@@ -1652,7 +1795,7 @@ test("a pinned contributor command stops before executing changed rules", t=>{
   assert.equal(ok(...pin,"guide","--json").benchmark,hash);
   const marker=join(cwd,"ran");
   write("test.mjs",'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+',"ran");');
-  for(const args of [["check"],["check","--validate"],["baseline"],["guide","--json"],["compare","--base","HEAD"]]){
+  for(const args of [["check"],["check","--validate"],["check","--validate","--reject","cost.txt"],["baseline"],["guide"],["guide","--json"],["compare","--base","HEAD"]]){
     const p=run(...pin,...args);
     assert.notEqual(p.status,0);
     assert.match(p.stderr,/benchmark changed/i);
@@ -1664,6 +1807,108 @@ test("a pinned contributor command stops before executing changed rules", t=>{
   assert.notEqual(run("baseline","--all","--expect-benchmark",hash).status,0);
   assert.notEqual(run(...pin,"baseline","--expect-benchmark",hash).status,0);
   assert.notEqual(run("baseline","--challenge","default","--expect-benchmark","not-a-pin").status,0);
+});
+
+test("try and setup keep selected editable files out of the fixed input set", (t) => {
+  const { cwd, write, run, ok, commit } = stagedProject(t);
+  mkdirSync(join(cwd, "src"));
+  write("src/extra value.txt", "3");
+  write("src/fixed.txt", "2");
+  write("src/limit.txt", "11");
+  write("score.mjs", `import {readFileSync as read} from "node:fs";
+    const n = name => Number(read(name));
+    console.log(JSON.stringify({score:n("cost.txt")+n("src/extra value.txt")+n("src/fixed.txt")+n("src/limit.txt")}));`);
+  write("test.mjs", `import {readFileSync as read} from "node:fs";
+    if (Number(read("src/extra value.txt"))<2) {
+      console.log('{"rejected":true}'); process.exitCode=1;
+    }`);
+  write("control.txt", "0");
+  commit();
+  const scope = ["--challenge","package"];
+  const inputs = ["cost.txt","min","test.mjs","score.mjs","--command",'["node","score.mjs"]',
+    "--editable","./src/limit.txt","--include","src","--editable","src/extra value.txt",
+    "--validate",'["node","test.mjs"]'];
+  const trial = ok(...scope,"try",...inputs);
+  assert.equal(trial.provisional,true);
+  assert.equal(trial.score,23);
+  assert.equal(trial.validation,"passed");
+  const manifest = join(cwd,"challenges/package/aptllm.json");
+  const preview = run(...scope,"setup",...inputs,"--dry-run");
+  assert.equal(preview.status,0,preview.stderr);
+  assert.match(preview.stdout,/"editable"/);
+  assert.match(preview.stdout,/src\/extra value\.txt/);
+  assert.equal(existsSync(manifest),false);
+  const applied = run(...scope,"setup",...inputs);
+  assert.equal(applied.status,0,applied.stderr);
+  const plan = JSON.parse(readFileSync(manifest));
+  assert.deepEqual(plan.inputs,["test.mjs","score.mjs","src/fixed.txt"]);
+  assert.deepEqual(plan.evaluate,{ command:["node","score.mjs"],editable:["src/limit.txt","src/extra value.txt"] });
+  assert.equal(plan.timeoutMs,30000);
+  const pin = ["--expect-benchmark",trial.benchmark];
+  const checked = ok(...scope,"check",...pin,"--reject-for","src/extra value.txt","control.txt");
+  assert.equal(checked.rejected,1);
+  assert.deepEqual(checked.editable,[plan.solution,...plan.evaluate.editable]);
+  assert.equal(ok(...scope,"baseline",...pin).score,trial.score);
+  assert.equal(run(...scope,"setup",...inputs).status,0);
+  assert.match(readFileSync(join(cwd,".github/aptllm/package.md"),"utf8"),/src\/limit\.txt/);
+  commit();
+  write("src/extra value.txt","2");
+  const result = ok(...scope,"compare",...pin,"--base","HEAD");
+  assert.equal(result.identical,false);
+  assert.equal(result.counts.improved,1);
+  assert.equal(result.pairs[0].delta,-1);
+  write("src/fixed.txt","0");
+  assert.notEqual(run(...scope,"baseline",...pin).status,0);
+});
+
+test("automatic evaluator profiles preserve commands and compiler timeouts with extra editables", t => {
+  const { cwd, write, run, ok }=stagedProject(t);
+  write("part.txt","9");
+  write("benchmark.rs","fn main(){}");
+  const args=["--challenge","pair","setup","cost.txt","benchmark.rs","min","--manifest-only"];
+  const made=run(...args,"--editable","part.txt");
+  assert.equal(made.status,0,made.stderr);
+  const manifest=JSON.parse(readFileSync(join(cwd,"challenges/pair/aptllm.json")));
+  assert.equal(manifest.timeoutMs,120000);
+  assert.deepEqual(manifest.inputs,["benchmark.rs"]);
+  assert.deepEqual(manifest.evaluate.editable,["part.txt"]);
+  assert.equal(manifest.evaluate.command[0],"bash");
+  assert.match(manifest.evaluate.command[2],/rustc/);
+  const trial=ok("try","cost.txt","score.mjs","min","--editable","part.txt");
+  assert.equal(trial.score,7);
+  assert.equal(trial.provisional,true);
+  assert.match(run("try","--help").stdout,/--editable/);
+  assert.match(run("setup","--help").stdout,/--editable/);
+});
+
+test("secondary editables never replace a fixed input, existing manifest or reserved setup output", t => {
+  const { cwd, write, run }=stagedProject(t);
+  write("part.txt","9");
+  write("README.md","Keep this chapter.\n");
+  const before=readFileSync(join(cwd,"aptllm.json"));
+  const common=["--challenge","pair","setup","cost.txt","score.mjs","min"];
+  for (const invalid of [
+    ["--editable","cost.txt"],
+    ["--editable","score.mjs"],
+    ["test.mjs","--editable","test.mjs"],
+    ["--editable","part.txt","--editable","./part.txt"],
+    ["--editable","missing.txt"],
+    ["--editable","../outside"],
+    ["--editable","./README.md"],
+    ["--editable","part.txt","--editable","Part.txt"],
+    [...Array.from({length:16},(_,i)=>["--editable","part"+i+".txt"]).flat()],
+  ]) {
+    const r=run(...common,...invalid);
+    assert.notEqual(r.status,0,invalid.join(" "));
+    assert.equal(existsSync(join(cwd,"challenges/pair/aptllm.json")),false);
+    assert.equal(existsSync(join(cwd,".github")),false);
+    assert.equal(readFileSync(join(cwd,"README.md"),"utf8"),"Keep this chapter.\n");
+  }
+  for (const flags of [[],["--invite-only"],["--all"]])
+    assert.notEqual(run("setup",...flags,"--editable","part.txt").status,0);
+  assert.notEqual(run("setup","cost.txt","score.mjs","min","--editable","part.txt").status,0);
+  assert.notEqual(run("try","cost.txt","score.mjs","min","--editable","score.mjs").status,0);
+  assert.deepEqual(readFileSync(join(cwd,"aptllm.json")),before);
 });
 
 test("an existing command previews its exact invitation with or without the optional workflow", t=>{
@@ -1689,4 +1934,458 @@ test("an existing command previews its exact invitation with or without the opti
   assert(local.stdout.includes(link));
   assert.equal(existsSync(join(cwd,".github/workflows/aptllm-report.yml")),false);
   assert.match(run(...args,"--no-workflow").stdout,/Already configured/);
+});
+
+function varyingMeasurements(t) {
+  const p = stagedProject(t);
+  // Use the call order for deterministic variation, independent of the clock.
+  const marker = JSON.stringify(join(p.cwd, "calls"));
+  p.write("score.mjs", [
+    "import fs from 'node:fs';",
+    "const path = " + marker + ";",
+    "fs.appendFileSync(path, 'x');",
+    "const bytes = fs.statSync(path).size % 2 ? 8 : 7;",
+    "console.log(JSON.stringify({metrics:{bytes,loss:12-bytes},cases:{one:bytes,two:2,three:12-bytes}}));",
+  ].join("\n"));
+  p.spec.criteria = [
+    { name: "bytes", direction: "min", weight: 1 },
+    { name: "loss", direction: "min", weight: 0 },
+  ];
+  p.save();
+  p.commit();
+  return p;
+}
+
+test("unchanged files report variation in scores, criteria and cases without inferring a change", (t) => {
+  const { run, ok, write } = varyingMeasurements(t);
+  const args = ["compare", "--base", "HEAD", "--repeat", "2", "--cases"];
+  const r = ok(...args);
+  assert.equal(r.identical, true);
+  assert.deepEqual(r.counts, { improved: 0, tied: 0, regressed: 0, invalid: 0, varied: 2 });
+  assert.equal(r.summary.valid, 2);
+  assert.deepEqual(r.pairs.map(p => p.delta), [-1, 1]);
+  assert.deepEqual(r.regressedCriteria, []);
+  for (const p of r.pairs) {
+    assert.equal(p.verdict, "varied");
+    assert.deepEqual(p.criteria.map(c => c.verdict), ["varied", "varied"]);
+    assert.deepEqual(p.cases, { varied: 2, unchanged: 1 });
+  }
+  const md = run(...args, "--markdown");
+  assert.equal(md.status, 0, md.stderr);
+  assert.match(md.stdout, /Repeatability/);
+  assert.match(md.stdout, /2 varied · 0 tied · 0 invalid/);
+  assert.match(md.stdout, /cases · 2 varied · 1 unchanged/);
+  assert.doesNotMatch(md.stdout + md.stderr, /improv|regress|private|calls/i);
+  write("cost.txt", "8");
+  const changed = ok(...args);
+  assert.equal(changed.identical, false);
+  assert.equal(changed.counts.improved, 1);
+  assert.equal(changed.counts.regressed, 1);
+  assert.equal(changed.counts.varied, undefined);
+  assert.deepEqual(changed.pairs[0].cases, { improved: 1, unchanged: 1, regressed: 1 });
+  assert.deepEqual(changed.regressedCriteria, [{pair: 1, names: ["loss"]}]);
+});
+
+test("repeatability preserves ties, validation failures and strict regression guards", (t) => {
+  const plain = stagedProject(t);
+  const args = ["compare", "--base", "HEAD"];
+  const tie = plain.ok(...args);
+  assert.equal(tie.identical, true);
+  assert.equal(tie.counts.tied, 1);
+  assert.equal(tie.counts.varied, 0);
+  plain.write("cost.txt", "1");
+  plain.commit();
+  const invalid = plain.run(...args);
+  assert.equal(invalid.status, 1);
+  const report = JSON.parse(invalid.stdout);
+  assert.equal(report.identical, true);
+  assert.equal(report.counts.invalid, 1);
+  assert.equal(report.counts.varied, 0);
+  assert.equal(report.summary.valid, 0);
+  assert.equal(report.validation, "failed");
+  const guard = varyingMeasurements(t);
+  guard.spec.status = "guard";
+  guard.save();
+  const failure = guard.run(...args, "--repeat", "2");
+  assert.equal(failure.status, 1);
+  const data = JSON.parse(failure.stdout);
+  assert.equal(data.identical, true);
+  assert.equal(data.counts.held, 1);
+  assert.equal(data.counts.regressed, 1);
+  assert.equal(data.counts.improved, 0);
+  assert.deepEqual(data.regressedCriteria, [{pair: 1, names: ["loss"]}, {pair: 2, names: ["bytes"]}]);
+});
+
+function confirmationProject(t) {
+  const project = stagedProject(t);
+  const { spec, write, save, commit } = project;
+  spec.confirmation = {
+    flag: "--confirmation",
+    inputs: ["holdout.txt"],
+    guards: [
+      { metric: "quality", direction: "max", tolerance: 1 },
+      { metric: "cost", direction: "min" },
+    ],
+  };
+  write("holdout.txt", "10");
+  write("test.mjs", `import fs from "node:fs";
+    if (fs.existsSync("holdout.txt")) throw Error("confirmation data reached validation");
+    if (Number(fs.readFileSync("cost.txt")) < 3) process.exit(1);
+    fs.writeFileSync("cost.txt", "999");`);
+  write("score.mjs", `import fs from "node:fs";
+    const value = Number(fs.readFileSync("cost.txt"));
+    if (value < 3 || value === 999) throw Error("invalid value measured");
+    const confirm = process.argv[2] === "--confirmation";
+    if (confirm !== fs.existsSync("holdout.txt")) throw Error("unexpected fixture scope");
+    const score = confirm ? value + Number(fs.readFileSync("holdout.txt")) : value;
+    console.log(JSON.stringify({ score, metrics: { quality: value, cost: value === 5 ? 8 : 7, other: 12345 }, cases: { x: score } }));`);
+  save();
+  commit();
+  return { ...project, compare: ["compare", "--base", "HEAD", "--confirm"] };
+}
+
+test("confirmation stages only selected inputs and can be pinned separately from development", (t) => {
+  const { ok, write, run, compare } = confirmationProject(t);
+  write("cost.txt", "6");
+  const development = ok("compare","--base","HEAD");
+  assert.equal(development.pairs[0].working.score, 6);
+  assert.equal(development.confirmation, undefined);
+  const dry = ok(...compare,"--dry-run");
+  const { fingerprint } = dry.confirmation;
+  assert.match(fingerprint, /^[0-9a-f]{64}$/);
+  assert.notEqual(fingerprint, development.benchmark);
+  assert.equal(dry.benchmark, development.benchmark);
+  assert.equal(dry.confirmation.state, "pending");
+  assert.equal(dry.confirmation.flag, "--confirmation");
+  assert.equal(dry.confirmation.inputCount, 1);
+  assert.equal(dry.pairs, undefined);
+  const args = ["--challenge", "default", "--expect-benchmark", development.benchmark, ...compare, "--expect-confirmation", fingerprint];
+  const report = ok(...args,"--repeat","2","--cases");
+  assert.equal(report.confirmation.state, "passed");
+  assert.equal(report.confirmation.fingerprint, fingerprint);
+  assert.equal(report.validation, "passed");
+  assert.equal(report.counts.improved, 2);
+  for (const pair of report.pairs) {
+    assert.equal(pair.working.score, 16);
+    assert.equal(pair.base.score, 17);
+    assert.deepEqual(pair.guards, [
+      {metric:"quality",direction:"max",tolerance:1,base:7,working:6,passed:true},
+      {metric:"cost",direction:"min",tolerance:0,base:7,working:7,passed:true},
+    ]);
+    assert.equal(pair.cases.improved, 1);
+  }
+  assert.doesNotMatch(JSON.stringify(report), /holdout\.txt|12345/);
+  const note = run(...args,"--markdown");
+  assert.equal(note.status,0);
+  assert.match(note.stdout,/confirmation.*passed/i);
+  assert.ok(note.stdout.includes(fingerprint));
+  assert.doesNotMatch(note.stdout,/holdout\.txt|12345/);
+  const guide = run("--challenge","default","--expect-benchmark",development.benchmark,"guide");
+  assert.ok(guide.stdout.includes("--expect-benchmark " + development.benchmark + " compare --base HEAD --confirm"));
+  const wrong = run(...compare,"--expect-confirmation", "0".repeat(64));
+  assert.equal(wrong.status,1);
+  assert.equal(wrong.stdout,"");
+  assert.match(wrong.stderr,/confirmation changed/i);
+  assert.equal(run("compare","--base","HEAD","--expect-confirmation",fingerprint).status,1);
+});
+
+test("confirmation withholds gains on guard failures, ties, invalid solutions and regressions", (t) => {
+  const { write, run, compare }=confirmationProject(t);
+  write("cost.txt","5");
+  const guard = run(...compare);
+  assert.equal(guard.status,1);
+  const receipt = JSON.parse(guard.stdout);
+  assert.equal(receipt.confirmation.state,"regression");
+  assert.equal(receipt.counts.improved,0);
+  assert.equal(receipt.counts.regressed,1);
+  assert.equal(receipt.pairs[0].delta,-2);
+  assert.deepEqual(receipt.pairs[0].guards.map(g=>g.passed),[false,false]);
+  const note = run(...compare,"--markdown");
+  assert.equal(note.status,1);
+  assert.match(note.stdout,/regression/i);
+  assert.match(note.stdout,/quality.*cost/);
+  for (const [value, state] of [["8","regression"],["7\n","tie"],["1","invalid"]]) {
+    write("cost.txt", value);
+    const result=run(...compare);
+    assert.equal(result.status,1);
+    const report=JSON.parse(result.stdout);
+    assert.equal(report.confirmation.state,state);
+    if (state==="invalid") {
+      assert.equal(report.validation,"failed");
+      assert.equal(report.pairs[0].working.score,null);
+    }
+  }
+});
+
+test("confirmation refuses rule drift and a separate base evaluator before execution", (t) => {
+  const { write, spec, save, commit, run, ok, compare }=confirmationProject(t);
+  const first=ok(...compare,"--dry-run");
+  write("holdout.txt","9");
+  assert.equal(ok("check").benchmark,first.benchmark);
+  const drift = run(...compare,"--dry-run");
+  assert.equal(drift.status,1);
+  assert.match(drift.stderr,/confirmation.*base/i);
+  commit();
+  const other=ok(...compare,"--dry-run");
+  assert.notEqual(first.confirmation.fingerprint,other.confirmation.fingerprint);
+  spec.confirmation.guards[0].tolerance = 2;
+  save();
+  assert.equal(run(...compare).status,1);
+  commit();
+  assert.notEqual(ok(...compare,"--dry-run").confirmation.fingerprint,other.confirmation.fingerprint);
+  assert.equal(run(...compare,"--base-evaluator","score.mjs=test.mjs").status,1);
+  write("score.mjs","throw Error('never run this')");
+  assert.match(run(...compare).stderr,/confirmation.*base/i);
+});
+
+test("confirmation validates the declared flag, files and metrics before running tools", (t) => {
+  const { spec, write, save, run, compare }=confirmationProject(t);
+  write("score.mjs","throw Error('never executed')");
+  const rule={flag:"--confirm"}, g={metric:"hits",direction:"max"};
+  for (const value of [undefined, null, {}, {flag:"--other"}, {...rule, inputs:null},
+    {...rule, inputs:["cost.txt"]}, {...rule,inputs:["TEST.mjs"]},
+    {...rule,inputs:["valid","valid/data"]}, {...rule,inputs:["../invalid"]},
+    {...rule,guards:[g,g]}, {...rule,guards:[{...g,tolerance:-1}]}, {...rule,guards:null},
+    {...rule,guards:[{...g,direction:"wrong"}]}, {...rule,unexpected:true}]) {
+    spec.confirmation=value;
+    save();
+    const r=run(...compare,"--dry-run");
+    assert.equal(r.status,1);
+    assert.match(r.stderr,/confirmation/i);
+    assert.equal(r.stdout,"");
+  }
+});
+
+test("confirmation requires finite guard values and accepts composite scores with extra guard metrics", (t) => {
+  const { write, spec, save, commit, run, ok, compare }=confirmationProject(t);
+  spec.confirmation = {flag:"--confirm", guards:[{metric:"count", direction:"max"}]};
+  write("score.mjs",'console.log(JSON.stringify({score:2,metrics:{count:null}}))');
+  save();
+  commit();
+  write("cost.txt","6");
+  const missing = run(...compare);
+  assert.equal(missing.status,1);
+  assert.match(missing.stderr,/guard metric.*count/i);
+  assert.equal(missing.stdout,"");
+  write("cost.txt","7");
+  spec.criteria = [{name:"bytes",direction:"min",weight:1}];
+  write("score.mjs", 'import fs from "node:fs";const bytes=Number(fs.readFileSync("cost.txt"));console.log(JSON.stringify({metrics:{bytes,...(process.argv.includes("--confirm")?{count:10}:{})}}))');
+  save();
+  commit();
+  write("cost.txt","6");
+  assert.equal(ok(...compare).confirmation.state,"passed");
+  assert.equal(ok("compare","--base","HEAD").pairs[0].verdict,"improved");
+});
+
+test("confirmation distinguishes a development win from a held-out regression", (t) => {
+  const { write, spec, save, commit, ok, run, compare }=confirmationProject(t);
+  spec.confirmation={flag:"--confirm"};
+  write("score.mjs",'import fs from "node:fs";const n=Number(fs.readFileSync("cost.txt"));console.log(JSON.stringify({score:process.argv.includes("--confirm")?9-n:n}))');
+  save();
+  commit();
+  write("cost.txt","6");
+  const primary=ok("compare","--base","HEAD");
+  assert.equal(primary.counts.improved,1);
+  assert.equal(primary.scope,"development");
+  assert.match(run("compare","--base","HEAD","--markdown").stdout,/development only/i);
+  const check=run(...compare);
+  assert.equal(check.status,1);
+  const held=JSON.parse(check.stdout);
+  assert.equal(held.scope,"confirmation");
+  assert.equal(held.counts.improved,0);
+  assert.equal(held.confirmation.state,"regression");
+  assert.equal(held.pairs[0].working.score,3);
+  assert.equal(held.pairs[0].base.score,2);
+});
+
+test("confirmation marks guard floors as held and refuses a stale open status", (t) => {
+  const { write, spec, save, commit, ok, run, compare }=confirmationProject(t);
+  const open=ok(...compare,"--dry-run");
+  spec.status="guard";
+  save(); commit();
+  const floor=ok(...compare,"--dry-run");
+  assert.notEqual(floor.confirmation.fingerprint,open.confirmation.fingerprint);
+  assert.equal(floor.benchmark,open.benchmark);
+  assert.equal(run(...compare,"--expect-confirmation",open.confirmation.fingerprint).status,1);
+  assert.equal(ok(...compare).confirmation.state,"held");
+  write("cost.txt","6");
+  const better=ok(...compare);
+  assert.equal(better.counts.improved,0);
+  assert.equal(better.counts.held,1);
+  write("cost.txt","5");
+  assert.equal(run(...compare).status,1);
+});
+
+test("confirmation refuses invalid and duplicate pins without exposing evaluator stderr", (t) => {
+  const { write, commit, ok, run, compare }=confirmationProject(t);
+  write("score.mjs","throw Error('private held-out diagnostic')");
+  commit();
+  const fingerprint=ok(...compare,"--dry-run").confirmation.fingerprint;
+  for (const rest of [["--expect-confirmation","X"],["--expect-confirmation",fingerprint,"--expect-confirmation",fingerprint],[]]) {
+    const bad=run(...compare,...rest);
+    assert.equal(bad.status,1);
+    assert.equal(bad.stdout,"");
+    assert.match(bad.stderr,/confirmation/i);
+    assert.doesNotMatch(bad.stderr,/private held-out diagnostic/);
+  }
+});
+
+test("confirmation handles multi-file profiles, empty guards, and a selected scalar report", (t) => {
+  const { write, spec, save, commit, ok, run, compare }=confirmationProject(t);
+  spec.confirmation={flag:"--confirm"};
+  spec.evaluate={command:["node","score.mjs"], editable:["part.txt"],result:{pointer:"/value",unit:"bytes",scale:2}};
+  write("part.txt","10");
+  write("score.mjs",'import fs from "node:fs";if(!process.argv.includes("--confirm"))throw Error("missing flag");console.log(JSON.stringify({value:Number(fs.readFileSync("part.txt"))}))');
+  save();
+  commit();
+  write("part.txt","5");
+  const output=ok(...compare);
+  assert.deepEqual(output.pairs[0].guards,[]);
+  assert.equal(output.pairs[0].base.score,20);
+  assert.equal(output.pairs[0].working.score,10);
+  assert.equal(output.confirmation.state,"passed");
+  spec.confirmation.inputs=["part.txt"];save();
+  assert.match(run(...compare,"--dry-run").stderr,/confirmation/);
+});
+
+function refusedPlan(result) {
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Comparison plan changed.+--dry-run/);
+  assert.doesNotMatch(result.stderr, /Pair .* start /);
+}
+
+test("reviewed comparison replays the selected edit, resolved commit, rules and measurements", (t) => {
+  const { cwd, write, ok, run, compare } = confirmationProject(t);
+  write("cost.txt", "6");
+  const preview = ok(...compare, "--cases", "--repeat", "2", "--dry-run");
+  const { plan } = preview;
+  assert.match(plan.fingerprint, /^[a-f0-9]{64}$/);
+  assert.deepEqual(plan.argv, [
+    "aptllm", "--challenge", "default", "--expect-benchmark", preview.benchmark,
+    "compare", "--base", preview.base, "--repeat", "2", "--cases", "--confirm",
+    "--expect-confirmation", preview.confirmation.fingerprint, "--expect-plan", plan.fingerprint,
+  ]);
+  assert.equal(plan.command, plan.argv.join(" "));
+  assert.doesNotMatch(JSON.stringify(plan), /holdout|score\.mjs|test\.mjs/);
+  const exact = plan.argv.slice(1);
+  const guarded = ["--expect-plan", plan.fingerprint, "--progress"];
+  assert.deepEqual(ok(...exact, "--dry-run").plan, plan);
+  const result = ok(...exact, "--json", "--progress");
+  assert.equal(result.planFingerprint, plan.fingerprint);
+  assert.equal(result.workingSha256, preview.workingSha256);
+  assert.equal(result.confirmation.state, "passed");
+  assert.equal(result.pairs.length, 2);
+  assert.equal(result.pairs[0].cases.improved, 1);
+  const review = run(...exact, "--markdown");
+  assert.equal(review.status, 0, review.stderr);
+  assert.ok(review.stdout.includes(plan.fingerprint));
+  for (const changed of [
+    [...compare, "--repeat", "2"],
+    [...compare, "--cases"],
+    ["compare", "--base", "HEAD", "--repeat", "2", "--cases"],
+  ]) refusedPlan(run(...changed, ...guarded));
+  write("cost.txt", "5");
+  refusedPlan(run(...exact, "--progress"));
+  write("cost.txt", "6");
+  execFileSync("git", ["-c", "user.name=Tester", "-c", "user.email=test@example.org",
+    "commit", "--allow-empty", "-qm", "move HEAD"], {cwd});
+  refusedPlan(run(...compare, "--repeat", "2", "--cases", ...guarded));
+  assert.equal(ok(...exact, "--dry-run").base, preview.base);
+});
+
+test("reviewed comparison binds secondary files, staged modes, manifest and fixed inputs", (t) => {
+  const { cwd, spec, write, save, commit, ok, run } = stagedProject(t);
+  spec.evaluate = {command: ["node", "score.mjs"], editable: ["part.txt"]};
+  const marker = join(cwd, "started");
+  write("test.mjs", `import fs from "node:fs";fs.writeFileSync(${JSON.stringify(marker)}, "started");`);
+  write("part.txt", "a");
+  save();
+  commit();
+  write("cost.txt", "6");
+  const args = ["compare", "--base", "HEAD"];
+  const { plan } = ok(...args, "--dry-run");
+  const guarded = [...args, "--expect-plan", plan.fingerprint, "--progress"];
+  write("part.txt", "b");
+  refusedPlan(run(...guarded));
+  write("part.txt", "a");
+  if (process.platform !== "win32") {
+    for (const file of ["cost.txt", "part.txt", "test.mjs"]) {
+      chmodSync(join(cwd, file), 0o755);
+      refusedPlan(run(...guarded));
+      chmodSync(join(cwd, file), 0o644);
+    }
+  }
+  assert.equal(ok(...guarded, "--dry-run").plan.fingerprint, plan.fingerprint);
+  spec.timeoutMs++;
+  save();
+  refusedPlan(run(...guarded));
+  spec.timeoutMs--;
+  save();
+  write("score.mjs", "throw Error('never start this')");
+  refusedPlan(run(...guarded));
+  assert.ok(!existsSync(marker));
+});
+
+test("reviewed comparison preserves a custom manifest and alternate base evaluator with spaces", (t) => {
+  const { cwd, spec, write, ok, run } = stagedProject(t);
+  mkdirSync(join(cwd, "my checks", "rate"), {recursive:true});
+  write("my checks/rate/aptllm.json", JSON.stringify(spec));
+  write("earlier scorer.mjs", 'console.log(JSON.stringify({score:17}))');
+  write("cost.txt", "6");
+  const preview = ok("--challenge", "rate", "--challenges-dir", "my checks/",
+    "compare", "--base", "HEAD", "--base-evaluator", "score.mjs=earlier scorer.mjs",
+    "--progress", "--dry-run");
+  const { plan } = preview;
+  assert.ok(plan.argv.includes("--progress"));
+  assert.ok(!plan.argv.includes("--expect-benchmark"));
+  assert.ok(plan.command.includes('"--challenges-dir=my checks"'));
+  assert.ok(plan.command.includes('"--base-evaluator=score.mjs=earlier scorer.mjs"'));
+  const exact = plan.argv.slice(1);
+  assert.deepEqual(ok(...exact, "--dry-run").plan, plan);
+  const replay = ok(...exact);
+  assert.equal(replay.planFingerprint, plan.fingerprint);
+  assert.equal(replay.pairs[0].base.score, 17);
+  assert.equal(replay.pairs[0].working.score, 6);
+  write("earlier scorer.mjs", 'console.log(JSON.stringify({score:19}))');
+  refusedPlan(run(...exact));
+});
+
+test("reviewed comparison needs one complete lowercase plan digest", (t) => {
+  const { run, ok } = stagedProject(t);
+  const args = ["compare", "--base", "HEAD", "--progress"];
+  const { fingerprint } = ok(...args, "--dry-run").plan;
+  for (const extra of [
+    ["--expect-plan="], ["--expect-plan", "f".repeat(63)], ["--expect-plan", "A".repeat(64)],
+    ["--expect-plan", fingerprint, "--expect-plan", fingerprint], ["--expect-plan"],
+  ]) {
+    const invalid = run(...args, ...extra);
+    assert.equal(invalid.status, 1);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /--expect-plan/);
+    assert.doesNotMatch(invalid.stderr, /Pair .* start /);
+  }
+  refusedPlan(run(...args, "--expect-plan", "0".repeat(64), "--dry-run"));
+  assert.match(run("compare", "--help").stdout, /plan\.command/);
+});
+
+test("the authoring schema documents local confirmation inputs and guard rules", (t) => {
+  const { ok } = stagedProject(t);
+  const schema = ok("schema");
+  assert.ok(!schema.required.includes("confirmation"));
+  const step = schema.properties.confirmation;
+  assert.ok(step, "confirmation is missing from aptllm schema");
+  assert.equal(step.additionalProperties, false);
+  assert.deepEqual(step.required, ["flag"]);
+  const { flag, inputs, guards } = step.properties;
+  assert.deepEqual(flag.enum, ["--confirm", "--confirmation"]);
+  assert.equal(inputs.maxItems, 16);
+  assert.equal(inputs.uniqueItems, true);
+  assert.equal(inputs.items.pattern, schema.properties.solution.pattern);
+  assert.equal(guards.items.additionalProperties, false);
+  assert.deepEqual(guards.items.required, ["metric", "direction"]);
+  assert.deepEqual(guards.items.properties.direction.enum, ["min", "max"]);
+  assert.equal(guards.items.properties.tolerance.minimum, 0);
+  assert.equal(guards.items.properties.tolerance.default, 0);
+  assert.match(step.description, /--confirm/);
 });
