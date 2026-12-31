@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync,
@@ -1710,7 +1711,7 @@ function briefSummary(b) {
     "",
   ].join("\n");
 }
-function localGuide(name, spec, { firstSteps = true, legacy = false, tuning = false, expected } = {}) {
+function localGuide(name, spec, { firstSteps = true, legacy = false, tuning = false, expected, author = false } = {}) {
   // Only a fingerprint supplied by the caller is an agreed comparison target.
   const command = "aptllm --challenge " + name + (expected ? " --expect-benchmark " + expected : "");
   const manifest = posix.join(folder(name), "aptllm.json");
@@ -1743,6 +1744,9 @@ function localGuide(name, spec, { firstSteps = true, legacy = false, tuning = fa
       spec.validate
         ? "Maintainers can use `" + command + " check --validate --reject FILE` for each known bad solution. Test both a semantic error and a proxy shortcut."
         : "Use the project’s own tests to catch incorrect behavior and shortcuts that only improve the benchmark.",
+      ...(author && spec.validate && editableFiles(spec).length > 1 ? [
+        "To test a different editable path, use `" + command + " check --reject-for EDITABLE FILE`. Each control replaces one file at a time.",
+      ] : []),
       "Include regression tests in the pull request. Files outside scoring scope need manual review and can prevent automatic scoring.",
     ]),
     "",
@@ -2141,12 +2145,14 @@ async function main() {
       if (args[i] === "--validate") {
         validate = true;
         args.splice(i, 1);
-      } else if (args[i] === "--reject") {
-        const path = args[i+1];
-        if (!path || path.startsWith("-") || reject.length >= 16)
-          throw Error("Use --reject FILE up to 16 times for one challenge.");
-        reject.push(file.parse(path));
-        args.splice(i, 2);
+      } else if (args[i] === "--reject" || args[i] === "--reject-for") {
+        const specific = args[i] === "--reject-for";
+        const target = specific ? args[i + 1] : undefined;
+        const path = args[i + (specific ? 2 : 1)];
+        if (!path || path.startsWith("-") || (specific && (!target || target.startsWith("-"))) || reject.length >= 16)
+          throw Error("Use --reject FILE or --reject-for EDITABLE FILE up to 16 times for one challenge.");
+        reject.push({target: specific ? file.parse(target) : undefined, path: file.parse(path)});
+        args.splice(i, specific ? 3 : 2);
       } else i++;
     }
   }
@@ -2191,8 +2197,9 @@ async function main() {
       if (command === "check") usage.push(
         "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
         "aptllm check --hosted [--require-workflow] [--validate]",
-        "aptllm [--challenge NAME] check --validate [--reject FILE ...]",
+        "aptllm [--challenge NAME] check --validate [--reject FILE ...] [--reject-for EDITABLE FILE ...]",
         "Checks are static by default. --validate requires and runs trusted tests. --reject tests a known bad replacement for the primary solution after a passing control.",
+        "--reject-for targets one declared editable path. Use up to 16 distinct replacements across both options. Each expected failure must exit 1 and print only {\"rejected\":true}.",
         "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
       );
       else usage.push(
@@ -2334,7 +2341,7 @@ async function main() {
         console.error("Skipped workflow check:", error.message);
       }
     }
-    if (reject.length) throw Error("--reject requires one challenge");
+    if (reject.length) throw Error("--reject and --reject-for require one challenge");
     if (validate && plans.some(p => !p.spec.validate))
       throw Error("All selected challenges must declare a validate command.");
     if (checkAll) {
@@ -2378,7 +2385,7 @@ async function main() {
     requireBenchmark(benchmark, expected);
     const brief = challengeBrief(name, spec, JSON.parse(raw), candidate, benchmark);
     if (guideJSON) return brief;
-    const guidance = localGuide(name, spec, { tuning:brief.mode === "tuning", expected }) + briefSummary(brief);
+    const guidance = localGuide(name, spec, { tuning:brief.mode === "tuning", expected, author:true }) + briefSummary(brief);
     if (name !== project.starter && !project.challenges?.[name]) return guidance;
     const details = orientation(root, name, project);
     return [
@@ -2475,21 +2482,46 @@ async function executeProfile(spec, env, candidate, fixtures, command) {
   }
 }
 
-// A mutation must be rejected for an expected reason. A syntax error, a
-// missing command and an interrupted test must never qualify a benchmark.
-async function mutationControls(root, spec, env, candidate, fixtures, paths) {
-  for (const path of paths) {
+// Read the entire plan before any validator runs. The same bytes can test
+// different destinations, but copies for the same destination count once.
+function mutationPlan(root, spec, candidate, controls) {
+  const editable = editableFiles(spec);
+  const plan = [];
+  for (const { target = spec.solution, path } of controls) {
+    const index = editable.indexOf(target);
+    if (index < 0) throw Error("Choose a declared editable file for --reject-for. Check " + target);
     const bytes = readInput(root, path, 262144, "Mutation exceeds 256 KiB");
-    if (bytes.includes(0) || bytes.equals(candidate[0]))
-      throw Error("Use a different text solution for --reject");
-    if (executable.has(candidate[0])) executable.add(bytes);
+    if (bytes.includes(0) || !isUtf8(bytes) || bytes.equals(candidate[index]))
+      throw Error("Use a different UTF-8 text solution for " + target);
+    if (plan.some(x => x.index === index && x.bytes.equals(bytes)))
+      throw Error("Duplicate mutation for " + target + ". Choose a different replacement.");
+    if (executable.has(candidate[index])) executable.add(bytes);
     else executable.delete(bytes);
-    const result = await executeProfile(spec, env, [bytes, ...candidate.slice(1)], fixtures, spec.validate);
-    if (result.status === 0) throw Error("Mutation survived validation: " + path);
-    let signal;
-    try { signal = JSON.parse(result.stdout); } catch {}
-    if (result.status !== 1 || signal?.rejected !== true)
-      throw Error('Expected explicit rejection for ' + path + ' with exit 1 and {"rejected":true} on stdout.');
+    plan.push({target, path, index, bytes});
+  }
+  return plan;
+}
+
+// A validator must emit one field with the boolean true. JSON.parse drops
+// duplicate keys. The exact marker has only one colon, even with escaped keys.
+function explicitRejection({status, stdout}) {
+  if (status !== 1 || stdout.indexOf(":") !== stdout.lastIndexOf(":")) return false;
+  try {
+    const signal = JSON.parse(stdout);
+    return signal?.rejected === true && Object.hasOwn(signal, "rejected");
+  } catch {
+    return false;
+  }
+}
+
+async function mutationControls(spec, env, candidate, fixtures, plan) {
+  for (const { target, path, index, bytes } of plan) {
+    const changed = candidate.with(index, bytes);
+    const result = await executeProfile(spec, env, changed, fixtures, spec.validate);
+    const description = path + " replacing " + target;
+    if (result.status === 0) throw Error("Mutation survived validation. Check " + description);
+    if (!explicitRejection(result))
+      throw Error('Expected explicit rejection for ' + description + ' with exit 1 and only {"rejected":true} on stdout.');
   }
 }
 function localReceipt(spec, data) {
@@ -2555,6 +2587,7 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
   ])
     if (process.env[key]) env[key] = process.env[key];
   if (spec.validate) {
+    const controls = reject.length ? mutationPlan(root, spec, candidate, reject) : [];
     let gate;
     try {
       gate = await executeProfile(spec, env, candidate, fixtures, spec.validate);
@@ -2573,7 +2606,7 @@ async function evaluate(root, name, spec, benchmark, mode, candidate, fixtures, 
     }
     info.validation = "passed";
     if (mode === "validate") {
-      await mutationControls(root, spec, env, candidate, fixtures, reject);
+      await mutationControls(spec, env, candidate, fixtures, controls);
       return { ...info, rejected:reject.length };
     }
   }

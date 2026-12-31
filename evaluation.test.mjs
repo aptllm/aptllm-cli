@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   writeFileSync,
@@ -399,7 +400,126 @@ test("mutation controls require explicit rejection, catch survivors and ignore c
   assert.notEqual(run("check", "--reject", "../outside").status, 0);
   assert.equal(readFileSync(join(cwd, "cost.txt"), "utf8"), "7");
   write("cost.txt", "1");
-  assert.match(run("check", "--reject", "wrong").stderr, /validation failed/i);
+  // Use a distinct mutation so this specifically exercises the failing control.
+  assert.match(run("check", "--reject", "slow").stderr, /validation failed.*withheld/i);
+});
+
+test("mutation checks require one unambiguous contract signal", (t) => {
+  const { run, ok, write } = stagedProject(t);
+  write("wrong","1");
+  function signal(text) {
+    write("test.mjs",`import fs from "node:fs";
+      if (fs.readFileSync("cost.txt","utf8") === "1") {
+        console.log(` + JSON.stringify(text) + `);
+        process.exitCode=1;
+      }`);
+  }
+  for (const text of ['{"rejected":false,"rejected":true}',
+                       '{"rejected":false,"\\u0072ejected":true}',
+                       '{"rejected":true,"reason":"unrelated exception"}',
+                       '{"rejected":true} {"rejected":true}', '{"rejected":1}']) {
+    signal(text);
+    const result = run("check","--reject","wrong");
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/explicit rejection/);
+    assert.doesNotMatch(result.stderr,/unrelated exception/);
+    assert.equal(result.stdout,"");
+  }
+  for (const text of [' { "rejected" : true } \n','{"\\u0072ejected":true}']) {
+    signal(text);
+    assert.equal(ok("check","--reject","wrong").rejected,1);
+  }
+});
+
+test("mutation checks do not count copies of the same control twice", (t) => {
+  const { run, write } = stagedProject(t);
+  write("wrong","1");
+  write("copy","1");
+  for (const path of ["wrong","copy"]) {
+    const result = run("check","--reject","wrong","--reject",path);
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/duplicate.*cost\.txt/i);
+    assert.equal(result.stdout,"");
+  }
+});
+
+test("mutation checks can target any editable file with all others held fixed", (t) => {
+  const { cwd, run, ok, write, spec, save } = stagedProject(t);
+  const target = "second file.txt";
+  write(target,"8");
+  write("incorrect","1");
+  write("survives","5");
+  write("same","8");
+  write("test.mjs",`import fs from "node:fs";
+    const x=fs.readFileSync("cost.txt","utf8"), y=fs.readFileSync("second file.txt","utf8");
+    if (x!=="7" && y!=="8") process.exit(2);
+    if (x==="1" || y==="1") { console.log('{"rejected":true}'); process.exitCode=1; }
+    fs.writeFileSync("second file.txt","0");`);
+  write("score.mjs",'throw Error("must not measure during author checks")');
+  spec.evaluate={ command:["node","score.mjs"], editable:[target] };
+  save();
+  const pin=ok("check").benchmark;
+  const verified=ok("--challenge","default","check","--expect-benchmark",pin,"--reject","incorrect","--reject-for",target,"incorrect");
+  assert.equal(verified.rejected,2);
+  assert.equal(verified.validation,"passed");
+  assert.equal(verified.benchmark,pin);
+  assert.equal(ok("check").benchmark,pin);
+  assert.match(run("check","--reject-for",target,"survives").stderr,/survived.*second file\.txt/i);
+  assert.match(run("check","--reject-for",target,"same").stderr,/different.*second file\.txt/i);
+  assert.match(run("check","--reject","incorrect","--reject-for","cost.txt","incorrect").stderr,/duplicate/i);
+  assert.equal(readFileSync(join(cwd,target),"utf8"),"8");
+  assert.equal(readFileSync(join(cwd,"cost.txt"),"utf8"),"7");
+  assert.match(run("check","--help").stdout,/--reject-for EDITABLE FILE/);
+  const hint=run("guide","--challenge","default","--expect-benchmark",pin);
+  assert.equal(hint.status,0,hint.stderr);
+  assert.ok(hint.stdout.includes("--expect-benchmark " + pin + " check --reject-for EDITABLE FILE"));
+});
+
+test("mutation checks inherit the target executable flag", {skip: process.platform==="win32"}, (t) => {
+  const { cwd, write, ok, spec, save } = stagedProject(t);
+  write("script","run");
+  write("wrong","bad");
+  write("test.mjs",`import fs from "node:fs";
+    if (!(fs.statSync("script").mode & 0o100) || (fs.statSync("cost.txt").mode & 0o100))
+      throw Error("Permissions changed");
+    if (["script","cost.txt"].some(f=>fs.readFileSync(f,"utf8")==="bad")) {
+      console.log('{"rejected":true}'); process.exitCode=1;
+    }`);
+  spec.evaluate={command:["node","score.mjs"],editable:["script"]};
+  save();
+  chmodSync(join(cwd,"script"),0o700);
+  chmodSync(join(cwd,"wrong"),0o600);
+  assert.equal(ok("check","--reject-for","script","wrong").rejected,1);
+  chmodSync(join(cwd,"wrong"),0o700);
+  assert.equal(ok("check","--reject","wrong").rejected,1);
+});
+
+test("mutation plans reject bad targets and malformed replacements before running any test", (t) => {
+  const { cwd, write, run } = stagedProject(t);
+  write("invalid-utf8", Buffer.from([255]));
+  write("wrong","1");
+  const flag = join(cwd,"ran");
+  write("test.mjs",`import fs from "node:fs";fs.writeFileSync(`+JSON.stringify(flag)+`,"ran");`);
+  for (const args of [
+    ["--reject","invalid-utf8"],
+    ["--reject","wrong","--reject","wrong"],
+    ["--reject-for","test.mjs","wrong"],
+    ["--reject-for","unknown","wrong"],
+    ["--reject-for","cost.txt","../outside"],
+    ["--reject-for","../outside","wrong"],
+    ["--reject-for","cost.txt","missing"],
+    ["--reject-for","cost.txt","--validate"],
+    ["--reject-for","cost.txt"],
+    ["--reject-for"],
+    ["--all","--reject-for","cost.txt","wrong"],
+    ["--challenge","default","--expect-benchmark","d".repeat(64),"--reject-for","cost.txt","wrong"],
+    [...Array(16).fill(["--reject","wrong"]).flat(),"--reject-for","cost.txt","wrong"],
+  ]) {
+    const result = run("check",...args);
+    assert.notEqual(result.status,0,args.join(" "));
+    assert.equal(result.stdout,"");
+    assert.equal(existsSync(flag),false,args.join(" "));
+  }
 });
 
 test("first guide shows editable paths and safe first steps before any code runs", (t) => {
