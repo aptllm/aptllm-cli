@@ -137,9 +137,26 @@ Use fresh build directories for paired measurements. Keep any warm development b
 
 Run `aptllm --challenges-dir .strategy --challenge local-bench check` to read `.strategy/local-bench/aptllm.json`. Use the same flags with `baseline` or `compare --base HEAD --dry-run`. Paths inside the manifest remain relative to the repository root. Keep the directory ignored in Git. This option does not change Git settings, install workflows or enable hosted discovery. A local manifest missing from the base will appear in `changedInputs`.
 
+## Preview a benchmark you already run
+
+Run `aptllm scan .` to find existing checks. Choose a production file, a test that exits nonzero on an incorrect shortcut and an evaluator that prints JSON with a finite `score`. Keep their dependencies in the fixed inputs. From a trusted checkout substitute the actual files and commands.
+
+```sh
+aptllm --challenge latency setup src/kernel.py min tests/check.py bench.py \
+  --command '["python3","-I","-B","bench.py"]' \
+  --validate '["python3","-I","-B","tests/check.py"]' \
+  --title "Reduce latency" --metric "Milliseconds" --dry-run
+```
+
+Review the proposed manifest, README link, validation steps and optional manual workflow together. Use `--no-workflow` for a local guide and badge without touching CI. If the README itself affects scoring, use `--manifest-only` and copy `aptllm --challenge latency guide` to a separate page. Preview first, then remove `--dry-run` only for the files you intend to write. Review `git diff` and new files before committing. The preview cannot prove that a command runs or that the benchmark rejects invalid changes.
+
 ## Give an agent a local task
 
 Run `aptllm --challenge NAME guide` to see the manifest, editable files, scoring direction and local commands for a configured challenge. Start with the static file check. Review the test and evaluator before running project code. Record a baseline before editing. The guide also includes a copyable agent request. It works with custom CI and manifest-only setup and leaves your repository, workflows and agent instructions untouched.
+
+For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits command arguments and file contents. File names, identifiers and metric labels can still be private. Compatibility describes the manifest shape. Check the installed [runner](https://github.com/aptllm/aptllm-runner#choose-an-execution-path), current revision, data and toolchain before trying a campaign. Use the CLI for paired edits to working files.
+
+With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
 
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 

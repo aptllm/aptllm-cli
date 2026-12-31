@@ -1565,3 +1565,92 @@ test("the delivery budget covers setup, every sender and summary with failed or 
   }
   assert.throws(() => workflowContent(["ok","$(date)"], [{evaluate:["node"]}]));
 });
+
+test("a challenge brief describes a bounded tuning task without copying commands or reading the network", t => {
+  const { cwd, spec, write, run, ok } = stagedProject(t);
+  mkdirSync(join(cwd,"challenges/workers"),{recursive:true});
+  const manifest = "challenges/workers/aptllm.json";
+  write("point.json","[3]");
+  const c = {...spec,solution:"point.json",bounds:[[1,4,1]],propose:["private-tool","private-argument"],
+    confirmation:{flag:"--confirm",guards:[{metric:"time",direction:"min"}]},validate:["not-installed","private-gate"]};
+  const plan = () => ok("--challenge","workers","guide","--json");
+  write(manifest,JSON.stringify(c));
+  const advice = plan();
+  assert.equal(advice.mode,"tuning");
+  assert.equal(advice.benchmark,ok("--challenge","workers","check").benchmark);
+  assert.deepEqual(advice.editable,["point.json"]);
+  assert.equal(advice.timeoutMs,5000);
+  assert.equal(advice.validation,"declared");
+  assert.equal(advice.confirmation.flag,"--confirm");
+  assert.deepEqual(advice.confirmation.guards,["time"]);
+  assert.equal(advice.runners.bun,"paired");
+  assert.equal(advice.runners.rust,"paired");
+  const message=run("--challenge","workers","guide");
+  assert.match(message.stdout,/numeric policy/i);
+  assert.match(message.stdout,/confirmation/i);
+  assert.doesNotMatch(message.stdout,/Reproduce the problem with a failing test|Start with a failing test/);
+  assert.doesNotMatch(message.stdout + JSON.stringify(advice),/private-tool|private-argument|private-gate/);
+  assert.equal(existsSync(join(cwd,".aptllm")),false);
+  c.seeds=[1,2];
+  c.criteria=[{name:"count",direction:"min",weight:1}];
+  write(manifest,JSON.stringify(c));
+  assert.deepEqual(plan().runners,{bun:"use-cli",rust:"use-cli"});
+  delete c.seeds;
+  delete c.criteria;
+  c.evaluate={command:spec.evaluate};
+  write(manifest,JSON.stringify(c));
+  assert.deepEqual(plan().runners,{bun:"use-cli",rust:"use-cli"});
+  c.evaluate=spec.evaluate;
+  c.confirmation.flag="--unsupported";
+  write(manifest,JSON.stringify(c));
+  assert.notEqual(plan().runners.bun,"paired");
+  assert.equal(plan().runners.rust,"use-cli");
+});
+
+test("a pinned contributor command stops before executing changed rules", t=>{
+  const { cwd, write, run, ok }=stagedProject(t);
+  const hash=ok("check").benchmark;
+  const pin=["--challenge","default","--expect-benchmark",hash];
+  assert.equal(ok(...pin,"baseline").score,7);
+  assert.equal(ok(...pin,"compare","--base","HEAD","--dry-run").identical,true);
+  assert.equal(ok(...pin,"guide","--json").benchmark,hash);
+  const marker=join(cwd,"ran");
+  write("test.mjs",'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+',"ran");');
+  for(const args of [["check"],["check","--validate"],["baseline"],["guide","--json"],["compare","--base","HEAD"]]){
+    const p=run(...pin,...args);
+    assert.notEqual(p.status,0);
+    assert.match(p.stderr,/benchmark changed/i);
+  }
+  assert.equal(existsSync(marker),false);
+  for(const args of [["check","--all"],["action"],["setup"],["compare","--base","HEAD","--base-evaluator","score.mjs=score.mjs"]]){
+    assert.notEqual(run(...pin,...args).status,0);
+  }
+  assert.notEqual(run("baseline","--all","--expect-benchmark",hash).status,0);
+  assert.notEqual(run(...pin,"baseline","--expect-benchmark",hash).status,0);
+  assert.notEqual(run("baseline","--challenge","default","--expect-benchmark","not-a-pin").status,0);
+});
+
+test("an existing command previews its exact invitation with or without the optional workflow", t=>{
+  const { cwd, run }=stagedProject(t);
+  const args=["--challenge","new","setup","cost.txt","min","test.mjs","score.mjs",
+    "--command",'["node","score.mjs"]',"--validate",'["node","test.mjs"]'];
+  const preview=run(...args,"--dry-run");
+  assert.equal(preview.status,0,preview.stderr);
+  assert.match(preview.stdout,/Proposed challenges\/new\/aptllm.json/);
+  assert.match(preview.stdout,/Proposed .github\/workflows\/aptllm-report.yml/);
+  assert.match(preview.stdout,/\[!\[AptLLM · new\]\(\.github\/aptllm\/new.svg\)\]\(\.github\/aptllm\/new.md\)/);
+  assert.match(preview.stdout,/check --validate/);
+  const local=run(...args,"--no-workflow","--dry-run");
+  assert.equal(local.status,0,local.stderr);
+  assert.doesNotMatch(local.stdout,/aptllm-report.yml|enable-push/);
+  assert.match(local.stdout,/\.github\/aptllm\/new.md/);
+  assert.equal(existsSync(join(cwd,".github")),false);
+  assert.equal(existsSync(join(cwd,"challenges/new/aptllm.json")),false);
+  assert.equal(run(...args,"--no-workflow","--manifest-only").status,1);
+  const written=run(...args,"--no-workflow");
+  assert.equal(written.status,0,written.stderr);
+  const link=readFileSync(join(cwd,"README.md"),"utf8").trim();
+  assert(local.stdout.includes(link));
+  assert.equal(existsSync(join(cwd,".github/workflows/aptllm-report.yml")),false);
+  assert.match(run(...args,"--no-workflow").stdout,/Already configured/);
+});
