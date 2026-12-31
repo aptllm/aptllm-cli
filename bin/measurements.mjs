@@ -38,6 +38,12 @@ export function reviewNote(result) {
   const repeatability = counts.varied !== undefined;
   const label = result.confirmation ? "Confirmation · " + result.confirmation.state :
     repeatability ? "Repeatability" : "Local comparison";
+  const outcomes = [
+    repeatability ? "varied" : result.status === "guard" ? "held" : "improved",
+    "tied",
+    ...(!repeatability || result.confirmation || counts.regressed ? ["regressed"] : []),
+    "invalid",
+  ];
   const lines = [
     "### AptLLM · " + literal(challenge) + " · " + label,
     "",
@@ -46,10 +52,7 @@ export function reviewNote(result) {
       (direction === "min" ? "lower" : "higher") +
       " is better. Both sides used the working evaluator.",
     "",
-    repeatability
-      ? counts.varied + " varied · " + counts.tied + " tied · " + counts.invalid + " invalid"
-      : (result.status === "guard" ? counts.held + " held · " : counts.improved + " improved · ") +
-        counts.tied + " tied · " + counts.regressed + " regressed · " + counts.invalid + " invalid",
+    outcomes.map(key => counts[key] + " " + key).join(" · "),
     "",
   ];
   if (result.scope === "development")

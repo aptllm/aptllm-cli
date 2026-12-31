@@ -2034,8 +2034,9 @@ test("repeatability preserves ties, validation failures and strict regression gu
   assert.equal(failure.status, 1);
   const data = JSON.parse(failure.stdout);
   assert.equal(data.identical, true);
-  assert.equal(data.counts.held, 1);
-  assert.equal(data.counts.regressed, 1);
+  assert.equal(data.counts.held, 0);
+  assert.equal(data.counts.regressed, 2);
+  assert.deepEqual(data.pairs.map(pair => pair.verdict), ["regressed", "regressed"]);
   assert.equal(data.counts.improved, 0);
   assert.deepEqual(data.regressedCriteria, [{pair: 1, names: ["loss"]}, {pair: 2, names: ["bytes"]}]);
 });
@@ -2403,6 +2404,7 @@ test("the authoring schema documents local confirmation inputs and guard rules",
   assert.deepEqual(step.required, ["flag"]);
   const { flag, inputs, guards } = step.properties;
   assert.deepEqual(flag.enum, ["--confirm", "--confirmation"]);
+  assert.match(flag.description, /once.*evaluate/i);
   assert.equal(inputs.maxItems, 16);
   assert.equal(inputs.uniqueItems, true);
   assert.equal(inputs.items.pattern, schema.properties.solution.pattern);
@@ -2682,4 +2684,135 @@ test("solver discovery distinguishes unavailable Git history from changed inputs
   assert.equal(check.stdout, "");
   assert.match(check.stderr, /Git.*commit/);
   assert.doesNotMatch(check.stderr, /private solver|fatal:|HEAD\^/i);
+});
+
+test("guard failures override aggregate improvements and ties before counting development and confirmation", t => {
+  const {run, spec, write, save, commit} = stagedProject(t);
+  spec.status = "guard";
+  spec.criteria = [
+    {name:"work", direction:"min", weight:1},
+    {name:"bytes", direction:"min", weight:0},
+  ];
+  spec.confirmation = {flag:"--confirm"};
+  write("score.mjs", `import fs from "node:fs";
+    const n = Number(fs.readFileSync("cost.txt"));
+    console.log(JSON.stringify({metrics:{work:n === 7 || n === 6 ? 3 : 2, bytes:n === 7 ? 7 : 8}}));`);
+  save();
+  commit();
+  for (const change of ["5", "6"]) {
+    write("cost.txt", change);
+    for (const confirmed of [false, true]) {
+      const args = ["compare", "--base", "HEAD", ...(confirmed ? ["--confirm"] : [])];
+      const result = run(...args);
+      assert.equal(result.status, 1, result.stderr);
+      const r = JSON.parse(result.stdout);
+      assert.equal(r.pairs[0].verdict, "regressed");
+      assert.equal(r.pairs[0].delta, change === "5" ? -1 : 0);
+      assert.deepEqual(r.counts, {improved:0, held:0, tied:0, regressed:1, invalid:0});
+      assert.deepEqual(r.regressedCriteria, [{pair:1, names:["bytes"]}]);
+      assert.equal(r.confirmation?.state, confirmed ? "regression" : undefined);
+      const md = run(...args, "--markdown");
+      assert.equal(md.status, 1);
+      assert.match(md.stdout, /0 held · 0 tied · 1 regressed · 0 invalid/);
+      assert.match(md.stdout, /\| 1 \| 3 \| [23] \| (?:-1|0) \| regressed \|/);
+    }
+  }
+});
+
+test("repeatability keeps every failed confirmation guard in the Markdown totals", t => {
+  const {cwd, spec, write, save, commit, run} = stagedProject(t);
+  spec.confirmation = {flag:"--confirmation", guards:[{metric:"memory",direction:"min"}]};
+  // One guard failure, one varying score and one tie. The second pair runs working first.
+  const marker = JSON.stringify(join(cwd, "calls"));
+  write("score.mjs", [
+    'import fs from "node:fs";',
+    "const file = " + marker + ";",
+    'fs.appendFileSync(file, "x");',
+    "const i = (fs.statSync(file).size - 1) % 6;",
+    "console.log(JSON.stringify({score:i === 2 ? 2 : 3, metrics:{memory:i === 1 ? 2 : 1}}));",
+  ].join("\n"));
+  save();
+  commit();
+  const args = ["compare","--base","HEAD","--confirm","--repeat","3"];
+  const result = run(...args);
+  assert.equal(result.status, 1, result.stderr);
+  const r = JSON.parse(result.stdout);
+  assert.equal(r.identical, true);
+  assert.equal(r.confirmation.state, "regression");
+  assert.deepEqual(r.pairs.map(pair => pair.verdict), ["regressed", "varied", "tied"]);
+  assert.deepEqual(r.counts, {improved:0, varied:1, tied:1, regressed:1, invalid:0});
+  const md = run(...args,"--markdown");
+  assert.equal(md.status, 1);
+  assert.match(md.stdout, /1 varied · 1 tied · 1 regressed · 0 invalid/);
+  assert.match(md.stdout, /Failed confirmation guards in pair 1.*memory/);
+});
+
+test("reserved confirmation flags stop static and executable commands before validation or scoring", t => {
+  const {cwd, spec, write, save, run, ok} = stagedProject(t);
+  const command = spec.evaluate;
+  const marker = join(cwd, "started");
+  write("test.mjs", 'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+', "x")');
+  const flags = ["--confirm","--confirmation"];
+  for (const [index, flag] of flags.entries()) {
+    for (const arg of [...flags,"--confirm=1","--confirmation=false"]) {
+      const argv = [...command, arg, "private-parameter"];
+      spec.evaluate = index ? {command:argv} : argv;
+      spec.confirmation = {flag};
+      save();
+      const result = run("check");
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /confirmation.*evaluate/i);
+      assert.doesNotMatch(result.stderr, /private-parameter/);
+    }
+    for (const args of [["check","--all"], ["guide","--json"], ["baseline"],
+                        ["compare","--base","HEAD"], ["compare","--base","HEAD","--confirm"]]) {
+      const invalid = run(...args);
+      assert.equal(invalid.status, 1);
+      assert.match(invalid.stderr, /confirmation.*evaluate/i);
+      assert.equal(invalid.stdout, "");
+      assert(!existsSync(marker));
+    }
+  }
+  spec.evaluate = [...command, "--confirm-size"];
+  save();
+  ok("check");
+  delete spec.confirmation;
+  spec.evaluate = [...command, "--confirm"];
+  save();
+  ok("check");
+});
+
+test("mixed guard repeats count a passing floor, tie, secondary loss and invalid score once each", t => {
+  const {cwd, spec, write, save, commit, run} = stagedProject(t);
+  spec.direction = "max";
+  spec.status = "guard";
+  spec.criteria = [
+    {name:"work", direction:"max", weight:1, min:1},
+    {name:"accuracy", direction:"max", weight:0},
+  ];
+  spec.confirmation = {flag:"--confirm"};
+  const marker = JSON.stringify(join(cwd, "calls"));
+  write("score.mjs", [
+    'import fs from "node:fs";',
+    "const file = " + marker + ";",
+    'fs.appendFileSync(file, "x");',
+    "const index = (fs.statSync(file).size - 1) % 8;",
+    "const [work,accuracy] = [[2,7],[3,7],[2,7],[2,7],[2,7],[3,6],[0,6],[2,7]][index];",
+    "console.log(JSON.stringify({metrics:{work,accuracy}}));",
+  ].join("\n"));
+  save();
+  commit();
+  write("cost.txt", "6");
+  const args = ["compare","--base","HEAD","--confirm","--repeat","4"];
+  const result = run(...args);
+  assert.equal(result.status, 1, result.stderr);
+  const r = JSON.parse(result.stdout);
+  assert.equal(r.confirmation.state, "invalid");
+  assert.equal(r.summary.excluded, 1);
+  assert.deepEqual(r.pairs.map(pair => pair.verdict), ["held", "tied", "regressed", "invalid"]);
+  assert.deepEqual(r.counts, {improved:0, held:1, tied:1, regressed:1, invalid:1});
+  const md = run(...args,"--markdown");
+  assert.equal(md.status, 1);
+  assert.match(md.stdout, /1 held · 1 tied · 1 regressed · 1 invalid/);
 });

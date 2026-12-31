@@ -618,7 +618,14 @@ function readInput(root, path, max, message) {
   }
 }
 function challengeDefinition(root, raw) {
-  const config = configSchema.parse(JSON.parse(raw));
+  const manifest = JSON.parse(raw);
+  const config = configSchema.parse(manifest);
+  const command = config.evaluate.command ?? config.evaluate;
+  // Reject the switch before running any development command, even in check
+  // or a dry run. The manifest alone declares when to append it.
+  if (Object.hasOwn(manifest, "confirmation") &&
+      command.some(arg => /^--confirm(?:ation)?(?:=|$)/.test(arg)))
+    throw Error("Reserve confirmation for the selected candidate. Remove --confirm and --confirmation from evaluate.");
   if (config.validate && config.volunteer)
     throw Error("Volunteer scoring cannot run validation commands");
   let declaration;
@@ -1689,8 +1696,6 @@ function confirmationRule(spec, raw, manifest) {
   const parsed = confirmationSchema.safeParse(raw.confirmation);
   if (!parsed.success) return;
   const {flag, inputs, guards} = parsed.data;
-  const command = Array.isArray(spec.evaluate) ? spec.evaluate : spec.evaluate.command;
-  if (command.some(arg => ["--confirm","--confirmation"].includes(arg))) return;
   if (new Set(guards.map(g=>g.metric)).size !== guards.length) return;
   const fixed = [
     manifest, ...editableFiles(spec), ...spec.inputs, ...(spec.proposalInputs ?? []),
@@ -2175,14 +2180,17 @@ async function compare(root, selected, args, localManifest, expected) {
       ? compareGuards(confirmation.guards, a.guardValues, b.guardValues) : undefined;
     delete a.guardValues;
     delete b.guardValues;
-    if (guards?.some(g=>!g.passed)) result.verdict = "regressed";
-    if (guard && result.verdict === "improved") result.verdict = "held";
-    counts[result.verdict]++;
     const criteria = a.metrics && b.metrics ? config.criteria?.map(({ name, direction }) => ({
       name, direction, ...difference(a.metrics[name], b.metrics[name], direction, repeatability),
     })) : undefined;
-    if (guard && (result.verdict === "regressed" || criteria?.some(c => c.verdict === "regressed")))
-      process.exitCode = 1;
+    // Finalize the pair once. An invalid score takes precedence over a
+    // regression, and a failed floor takes precedence over a gain or tie.
+    const missedFloor = guard && criteria?.some(c => c.verdict === "regressed");
+    if (result.verdict !== "invalid" && (missedFloor || guards?.some(g => !g.passed)))
+      result.verdict = "regressed";
+    else if (guard && result.verdict === "improved") result.verdict = "held";
+    counts[result.verdict]++;
+    if (guard && result.verdict === "regressed") process.exitCode = 1;
     pairs.push({ base: a, working: b, ...result, criteria, cases, guards });
   }
   if (config.validate) comparison.validation = pairs.some(p =>
@@ -2199,7 +2207,7 @@ async function compare(root, selected, args, localManifest, expected) {
     }
   }
   if (confirmation) {
-    const state = counts.invalid ? "invalid" : counts.regressed || (guard && regressedCriteria.length) ? "regression" :
+    const state = counts.invalid ? "invalid" : counts.regressed ? "regression" :
       guard ? "held" : counts.improved === repeat ? "passed" : counts.tied === repeat ? "tie" : "inconclusive";
     comparison.confirmation.state = state;
     if (state !== "passed" && state !== "held") {
@@ -2404,6 +2412,7 @@ async function main() {
     shared.properties.extra.uniqueItems = true;
     const step = schema.properties.confirmation;
     step.description = "Use compare --confirm for a selected change. Review both revisions with the same rules.";
+    step.properties.flag.description = "Appended once for confirmation. Leave both --confirm and --confirmation out of evaluate.";
     step.properties.inputs.uniqueItems = true;
     step.properties.inputs.description = "Separate files for confirmation scoring only. Keep paths distinct from other inputs and editable files.";
     step.properties.guards.description = "Use a distinct metric name for each guard. Tolerance is the largest permitted loss in the metric’s units.";
