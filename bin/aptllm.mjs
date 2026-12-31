@@ -2173,10 +2173,6 @@ async function main() {
         "aptllm " + command + " --only NAME,NAME",
         "aptllm " + command + " --group NAME",
       ];
-      if (command === "baseline") usage.push(
-        "aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER",
-        "Exit with an error on a worse development score. Ties pass. Run confirmation separately.",
-      );
       if (command === "check") usage.push(
         "aptllm check --all [--report-only NAME,NAME] [--require-workflow]",
         "aptllm check --hosted [--require-workflow] [--validate]",
@@ -2184,7 +2180,11 @@ async function main() {
         "Checks are static by default. --validate requires and runs trusted tests. --reject tests a known bad replacement for the primary solution after a passing control.",
         "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
       );
-      else usage.push("aptllm baseline --all", "Run trusted evaluators locally. Review their commands and data requirements first.");
+      else usage.push(
+        "aptllm baseline --all", "Run trusted evaluators locally. Review their commands and data requirements first.",
+        "aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER",
+        "Exit with an error on a worse development score. Ties pass. Run confirmation separately.",
+      );
       return usage.join("\n");
     }
   }
