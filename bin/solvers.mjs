@@ -4,7 +4,6 @@ import { spawnSync } from "node:child_process";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { devNull } from "node:os";
 import { posix, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -57,7 +56,8 @@ function checkout(cwd, deadline, error) {
         windowsHide: true,
         env: {
           ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
-          GIT_CONFIG_GLOBAL: devNull,
+          // Use Git's portable null path. Node's Windows device path is not a Git config file.
+          GIT_CONFIG_GLOBAL: "/dev/null",
           GIT_CONFIG_NOSYSTEM: "1",
           GIT_OPTIONAL_LOCKS: "0",
           GIT_ALLOW_PROTOCOL: "",
@@ -66,7 +66,11 @@ function checkout(cwd, deadline, error) {
         },
       },
     );
-    if (result.error || result.status !== 0 || !isUtf8(result.stdout)) throw Error(error);
+    if (result.error || result.status !== 0 || !isUtf8(result.stdout)) {
+      if (args[0] === "rev-parse")
+        throw Error("Cannot read local Git history. Check that Git is installed and the checkout has a commit.");
+      throw Error(error);
+    }
     return result.stdout.toString();
   };
   const head = () => git("rev-parse", "--verify", "HEAD^{commit}").trim();

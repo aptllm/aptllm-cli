@@ -2671,3 +2671,15 @@ test("solver files cannot double as holdouts, editable files or scoring inputs",
   commit();
   refuse();
 });
+
+test("solver discovery distinguishes unavailable Git history from changed inputs without logging paths", t => {
+  const {cwd, args, run} = gridProject(t);
+  const dir = join(cwd, "private solver");
+  mkdirSync(dir);
+  execFileSync("git", ["init", "-q"], {cwd:dir, stdio:"pipe"});
+  const check = run(...args, "--strategy", dir);
+  assert.equal(check.status, 1);
+  assert.equal(check.stdout, "");
+  assert.match(check.stderr, /Git.*commit/);
+  assert.doesNotMatch(check.stderr, /private solver|fatal:|HEAD\^/i);
+});
