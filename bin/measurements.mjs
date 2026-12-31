@@ -36,7 +36,8 @@ export function reviewNote(result) {
     value.replace(/[\x60|\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim() +
     "\x60";
   const repeatability = counts.varied !== undefined;
-  const label = repeatability ? "Repeatability" : "Local comparison";
+  const label = result.confirmation ? "Confirmation · " + result.confirmation.state :
+    repeatability ? "Repeatability" : "Local comparison";
   const lines = [
     "### AptLLM · " + literal(challenge) + " · " + label,
     "",
@@ -51,6 +52,8 @@ export function reviewNote(result) {
         counts.tied + " tied · " + counts.regressed + " regressed · " + counts.invalid + " invalid",
     "",
   ];
+  if (result.scope === "development")
+    lines.push("Development only. The project declares a separate confirmation step.", "");
   if (result.status === "guard") lines.push("Regression guard. Preserve the existing floor.", "");
   lines.push("Validation " + result.validation + ".", "");
   for (const warning of result.warnings) lines.push("**Review** " + literal(warning), "");
@@ -97,6 +100,8 @@ export function reviewNote(result) {
         (summary.valid === 1 ? "pair." : "pairs."),
     );
   for (const [i, p] of pairs.entries()) {
+    const failed = p.guards?.filter(g=>!g.passed).map(g=>literal(g.metric));
+    if (failed?.length) lines.push("", "**Failed confirmation guards in pair " + (i + 1) + "** " + failed.join(", "));
     const misses = p.criteria
       ?.filter((c) => c.verdict === "regressed")
       .map((c) => literal(c.name));
@@ -117,10 +122,13 @@ export function reviewNote(result) {
     "",
     "- Base revision " + literal(result.base),
     "- Benchmark " + literal(result.benchmark),
+    ...(result.confirmation ? ["- Confirmation fingerprint " + literal(result.confirmation.fingerprint)] : []),
     "- Base solution SHA-256 " + literal(result.baseSha256),
     "- Working solution SHA-256 " + literal(result.workingSha256),
     "",
-    "Local evidence only. Review correctness, environment and confirmation separately.",
+    result.confirmation
+      ? "Local confirmation only. Review correctness and environment. Independent reproduction is still needed."
+      : "Local evidence only. Review correctness, environment and confirmation separately.",
   );
   return lines.join("\n");
 }

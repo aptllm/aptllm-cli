@@ -214,6 +214,28 @@ Each comparable pair retains both measurements. The JSON `summary` describes val
 
 To prepare a pull request note locally, run `aptllm --challenge NAME compare --base HEAD --repeat 3 --markdown`. Use a parent revision for a committed change. This prints a Markdown table, guard and input warnings, secondary regressions and fingerprints. Nothing is uploaded. Review names, scores and hashes for sensitive information before copying them into a pull request. Include the toolchain, project checks and any confirmation results separately. JSON remains the default for automation.
 
+## Confirm the selected change
+
+Use development inputs to explore. When the project declares a separate `confirmation` step, reserve those inputs for one selected change. In a trusted checkout, replace NAME with the challenge name, SHA256 with the reviewed development fingerprint and REV with the base commit used during development.
+
+```sh
+aptllm --challenge NAME --expect-benchmark SHA256 compare --base REV --confirm --dry-run
+```
+
+Review the manifest, validation command, evaluator and held-out files. Check that the evaluator really switches inputs. The preview runs no project code. Replace PIN with the returned `confirmation.fingerprint` and keep the same base and solution hashes.
+
+```sh
+aptllm --challenge NAME --expect-benchmark SHA256 compare --base REV --confirm --expect-confirmation PIN
+```
+
+The second fingerprint covers the development benchmark, fixed executable modes, challenge status, timeout, confirmation flag, guard rules and additional inputs. You can omit `--expect-confirmation` to review a local pair without a prior pin. Confirmation requires unchanged rules and fixed inputs at the base. A separate base evaluator is incompatible. Both sides use fresh directories for validation and evaluation. Only the confirmation evaluator receives the additional files.
+
+For an open challenge, each pair must strictly improve and pass every guard. A tie, mixed evidence, a regression or an invalid pair exits unsuccessfully. A challenge marked `guard` can hold its floor without a gain. Inspect `confirmation.state`, `pairs[].guards`, validation, criteria and project tests before sharing. A normal comparison on these challenges says `scope: "development"`. Keep the two scores separate. Confirmation is local and does not update a badge or prove independent reproduction.
+
+### Declare the project check
+
+In `aptllm.json`, set `confirmation.flag` to `--confirm` or `--confirmation`. The CLI appends it as one argument to the evaluator. Optional `confirmation.inputs` lists up to 16 distinct files totaling at most 8 MiB. Each entry in `confirmation.guards` names a unique `metric`, a `direction` of `min` or `max` and an optional nonnegative `tolerance` in the metric's own units. Return a finite value for each guard under the top-level `metrics` object alongside the usual score, criteria or samples. A loss greater than the tolerance fails the pair even when the main score improves. A program that ignores the flag cannot establish a held-out result.
+
 ## Keep an accepted score
 
 After a merge, remeasure the default branch in a comparable environment. Compare the PR, merge commit and next baseline. Account for any intervening commits. Keep the accepted score and full fingerprint from the reviewed result outside the measured inputs.
