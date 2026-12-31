@@ -1240,7 +1240,7 @@ test("updating a generated workflow changes only the two reviewed pins", (t) => 
   }
 });
 
-test("pin updates refuse changes to names, triggers, selection and custom steps", (t) => {
+test("pin updates leave names, triggers and selection intact and refuse custom steps", (t) => {
   const { run, cwd, write, spec } = stagedProject(t);
   const previous = "cc618ebb5e8263656eace9076e7e0b882a9be758";
   const path = ".github/workflows/aptllm-report.yml";
@@ -1270,10 +1270,16 @@ test("pin updates refuse changes to names, triggers, selection and custom steps"
   write(path, generated);
   mkdirSync(join(cwd, "challenges/new"), { recursive: true });
   write("challenges/new/aptllm.json", JSON.stringify(spec));
-  assert.equal(upgrade().status, 1);
-  write("aptllm.hosted.json", '["default"]');
-  assert.equal(upgrade().status, 1);
-  assert.equal(read(), generated);
+  for (const hosted of [false, true]) {
+    if (hosted) write("aptllm.hosted.json", '["default"]');
+    write(path, generated);
+    const paired = generated.replaceAll(previous, validationPin);
+    const updated = upgrade();
+    assert.equal(updated.status, 0, updated.stderr);
+    assert.match(updated.stdout, /--reconcile --dry-run/);
+    assert.equal(read(), paired);
+    assert.equal(run("check", "--all", "--require-workflow").status, 1);
+  }
 });
 
 test("invitations protect all benchmarks, including local-only and shared inputs", t => {
@@ -1373,4 +1379,189 @@ test("publication previews name every challenge that will stop sending public up
   assert.match(preview("--private"), /Public updates stop for default, second\./);
   assert.doesNotMatch(preview("--public","default","--public","second"), /Public updates stop/);
   assert.equal(run("check","--all","--require-workflow").status,0);
+});
+
+for (const visibility of ["private", "designated"]) {
+  test("hosted workflow inputs match the selection in both directions for " + visibility + " jobs", t => {
+    const { cwd, run, write, env } = stagedProject(t);
+    const file = ".github/workflows/aptllm-report.yml";
+    const read = () => readFileSync(join(cwd, file), "utf8");
+    const check = (...flags) => run("check", "--all", ...flags);
+    const reconcile = (...flags) => run("setup", "--all", "--reconcile", ...flags);
+    const names = visibility === "private" ? ["--private"] : ["--enable-push", "--public", "default"];
+    write("aptllm.hosted.json", '["default"]');
+    assert.equal(run("setup", "--all", ...names).status, 0);
+    const initial = read();
+    assert.equal(check("--require-workflow").status, 0);
+    rmSync(join(cwd, "aptllm.hosted.json"));
+    env.INPUT_HOSTED = "true";
+    env.GITHUB_OUTPUT = join(cwd, "out");
+    assert.equal(run("action").status, 1);
+    assert(!existsSync(env.GITHUB_OUTPUT));
+    const advice = check();
+    assert.equal(advice.status, 0);
+    assert.equal(JSON.parse(advice.stdout).length, 1);
+    assert.match(advice.stderr, /default.*aptllm\.hosted\.json.*--reconcile/);
+    const strict = check("--require-workflow");
+    assert.equal(strict.status, 1);
+    assert.match(strict.stderr, /default.*aptllm\.hosted\.json.*--reconcile/);
+    assert.equal(check("--report-only","default","--require-workflow").status, 1);
+    const preview = reconcile("--dry-run");
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /^- +hosted: "true"/m);
+    assert.equal(read(), initial);
+    assert.equal(reconcile().status, 0);
+    assert.equal(read(), initial.replace('          hosted: "true"\n', ""));
+    assert.equal(check("--require-workflow").status, 0);
+    delete env.INPUT_HOSTED;
+    assert.equal(run("action").status, 0);
+    assert.match(readFileSync(env.GITHUB_OUTPUT, "utf8"), /score=7/);
+    write("aptllm.hosted.json", '["default"]');
+    for (const flag of ["--all", "--hosted"]) {
+      const result = run("check", flag, "--require-workflow");
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /default.*hosted.*--reconcile/i);
+    }
+    assert.equal(reconcile().status, 0);
+    assert.equal(read(), initial);
+    assert.equal(check("--require-workflow").status, 0);
+  });
+}
+
+test("pin-only updates leave a newly added challenge for a separate scope preview", t => {
+  const { cwd, run, write, spec } = stagedProject(t);
+  const path = ".github/workflows/aptllm-report.yml";
+  mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  mkdirSync(join(cwd, "challenges/two"), { recursive: true });
+  const added = JSON.stringify({ ...spec, evaluate: ["bun", "score.mjs"] });
+  write("challenges/two/aptllm.json", added);
+  const oldPin = "cc618ebb5e8263656eace9076e7e0b882a9be758";
+  const setup = (...args) => run("setup", "--all", ...args);
+  for (const [manual, selected] of [[true, []], [false, ["default"]]]) {
+    const paired = workflowContent(["default"], [spec], manual, false, selected).replaceAll("\n","\r\n");
+    const original = paired.replaceAll(validationPin, oldPin);
+    write(path, original);
+    const read = () => readFileSync(join(cwd, path), "utf8");
+    const publish = (...args) => setup("--enable-push", "--public", "two", ...args);
+    assert.match(publish("--dry-run").stderr, /--update-pins/);
+    const preview = setup("--update-pins", "--dry-run");
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /Challenges: default\n/);
+    assert.match(preview.stdout, /--reconcile --dry-run/);
+    assert.doesNotMatch(preview.stdout, /Measure two|Report two|Public updates stop/);
+    assert.equal(read(), original);
+    assert.equal(setup("--update-pins").status, 0);
+    assert.equal(read(), paired);
+    assert.equal(run("check", "--all", "--require-workflow").status, 1);
+    const scope = setup("--reconcile", "--dry-run");
+    assert.equal(scope.status, 0, scope.stderr);
+    assert.match(scope.stdout, /Measure two/);
+    assert.match(scope.stdout, /setup-bun/);
+    assert.doesNotMatch(scope.stdout, /Public updates stop/);
+    const next = publish("--dry-run");
+    assert.equal(next.status, 0, next.stderr);
+    if (!manual) assert.match(next.stdout, /Public updates stop for default\./);
+    assert.equal(read(), paired);
+    assert.equal(publish().status, 0);
+    assert.deepEqual(read().match(/APTLLM_PUBLIC_CHALLENGE: ".+"/g), ['APTLLM_PUBLIC_CHALLENGE: "two"']);
+    assert.equal(readFileSync(join(cwd, "challenges/two/aptllm.json"), "utf8"), added);
+    assert.equal(run("check", "--all", "--require-workflow").status, 0);
+  }
+});
+
+test("the report job budgets for all 32 senders and summarizes pending names", async () => {
+  const names = Array.from({length: 32}, (_,i) => "trial-" + i);
+  const yaml = workflowContent(names, [{ evaluate: ["node"] }], false, true, [names.at(-1)]);
+  const [measure, report] = yaml.split("\n  report:\n");
+  assert(!measure.includes("id-token: write"));
+  const budget = Number(report.match(/^    timeout-minutes: (\d+)$/m)[1]) * 60;
+  let elapsed = 0;
+  for (const name of names) {
+    const d = delivery([rejected(503, undefined, "10")]);
+    d.env.APTLLM_CHALLENGE = name;
+    if (name === names.at(-1)) d.env.APTLLM_PUBLIC_CHALLENGE = name;
+    await d.run();
+    assert.deepEqual(d.waits, [10000]);
+    assert.equal(d.bodies.length, 2);
+    assert.equal(JSON.parse(d.bodies[1]).publicPush, name === names.at(-1) ? true : undefined);
+    elapsed += d.waits[0]/1000;
+  }
+  assert.equal(elapsed, 320);
+  assert(budget > elapsed, "retry sleeps alone exceed the job timeout");
+  assert.match(report, /GITHUB_STEP_SUMMARY/);
+  assert.match(report, /pending/i);
+  assert(!report.includes("needs.evaluate.outputs.result32"));
+  assert.equal(report.match(/APTLLM_PUBLIC_CHALLENGE/g).length, 1);
+});
+
+test("pin preview highlights only changed refs even across many unchanged lines", t => {
+  const {cwd, run, spec, write} = stagedProject(t);
+  const path = ".github/workflows/aptllm-report.yml";
+  mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  const old = "cc618ebb5e8263656eace9076e7e0b882a9be758";
+  const next = workflowContent(["default"], [spec], true);
+  write(path, next.replaceAll(validationPin, old));
+  const result = run("setup", "--all", "--update-pins", "--dry-run");
+  assert.equal(result.status, 0, result.stderr);
+  const changed = result.stdout.split("\n").filter(line => /^[+-] /.test(line));
+  assert.equal(changed.length, 4);
+  assert(changed.every(line => line.endsWith(line[0] === "+" ? validationPin : old)));
+});
+
+test("reconciliation preserves manual triggers and refuses custom or ambiguous edits", t => {
+  const { cwd, write, spec, run } = stagedProject(t);
+  const path = ".github/workflows/aptllm-report.yml";
+  const reconcile = (...flags) => run("setup", "--all", "--reconcile", ...flags);
+  const read = () => readFileSync(join(cwd, path), "utf8");
+  assert.equal(reconcile().status, 1);
+  assert(!existsSync(join(cwd, path)));
+  mkdirSync(join(cwd, ".github/workflows"), {recursive:true});
+  mkdirSync(join(cwd, "challenges/two"), {recursive:true});
+  write("challenges/two/aptllm.json", JSON.stringify(spec));
+  const initial = workflowContent(["default"], [spec], true);
+  for (const custom of [initial + "# customized\n", initial.replace("contents: read", "contents: write"),
+    initial.replace("\n","\r\n"), initial.replace("workflow_dispatch:", "workflow_dispatch:\n  push:")]) {
+    write(path, custom);
+    assert.equal(reconcile().status, 1);
+    assert.equal(read(), custom);
+  }
+  write(path, initial);
+  for (const flag of ["--enable-push", "--private", "--update-pins", "--public=two"]) {
+    assert.equal(reconcile(flag).status, 1);
+    assert.equal(read(), initial);
+  }
+  assert.equal(reconcile().status, 0);
+  assert.equal(read(), workflowContent(["default","two"], [spec,spec], true));
+  assert.doesNotMatch(read(), /APTLLM_PUBLIC_CHALLENGE|^  push:/m);
+  assert.match(reconcile("--dry-run").stdout, /No workflow changes/);
+  write(path, workflowContent(["default","two"], [spec,spec], false, false, ["default","two"]));
+  write("aptllm.hosted.json", '["two"]');
+  assert.match(reconcile("--dry-run").stdout, /Public updates stop for default\./);
+  assert.equal(reconcile().status, 0);
+  assert.equal(read(), workflowContent(["two"], [spec], false, true, ["two"]));
+});
+
+test("the delivery budget covers setup, every sender and summary with failed or skipped steps", () => {
+  for (const size of [2, 8, 32]) {
+    const names = Array.from({length: size}, (_, i) => "task-" + i);
+    const report = workflowContent(names, [{evaluate:["node"]}]).split("\n  report:\n")[1];
+    const minutes = Number(report.match(/^    timeout-minutes: (\d+)/m)[1]);
+    const setup = [...report.matchAll(/^        timeout-minutes: (\d+)/gm)].map(m => Number(m[1]));
+    assert.equal(setup.length, 2);
+    const senders = [...report.matchAll(/run: timeout --kill-after=(\d+)s (\d+)s node kit\/aptllm-report\.ts/g)];
+    assert.equal(senders.length, size);
+    assert(senders.every(m => Number(m[2]) > 65));
+    const bound = setup.reduce((sum, n) => sum + n * 60, 0) +
+      senders.reduce((sum, m) => sum + Number(m[1]) + Number(m[2]), 0);
+    assert(minutes * 60 >= bound + 60);
+    assert(minutes <= 45);
+    const summary = report.split("      - name: Check report delivery\n")[1];
+    assert.match(summary, /if: \$\{\{ !cancelled\(\) \}\}/);
+    assert.doesNotMatch(summary, /APTLLM_RESULT|needs\.evaluate\.outputs|ACTIONS_ID_TOKEN|Authorization/);
+    for (const [i, name] of names.entries()) {
+      assert.equal(report.split("        id: r" + i + "\n").length, 2);
+      assert(summary.includes("**" + name + "** — ${{ steps.r" + i + ".outcome == 'success' && 'confirmed' || 'pending' }}"));
+    }
+  }
+  assert.throws(() => workflowContent(["ok","$(date)"], [{evaluate:["node"]}]));
 });

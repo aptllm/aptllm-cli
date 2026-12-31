@@ -13,7 +13,7 @@ import { z } from "./zod.mjs";
 import { runEvaluator, diagnostic } from "./supervise.mjs";
 import { reviewNote, summarize } from "./measurements.mjs";
 import { diffReview, reviewer } from "./review.mjs";
-import { workflowContent, validationPin, needsValidationAction, generatedWorkflow, workflowDiff } from "./workflow.mjs";
+import { workflowContent, reportMinutes, validationPin, needsValidationAction, generatedWorkflow, workflowDiff } from "./workflow.mjs";
 
 // evaluator
 var languages = new Map([
@@ -563,7 +563,7 @@ var configSchema = z.object({
 });
 // setup
 var usage =
-  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all --update-pins [--dry-run]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
+  "aptllm [--challenge NAME] setup [SOLUTION EVALUATOR [min|max] [INPUT ...]] [--title TEXT] [--metric TEXT] [--dry-run] [--manifest-only | --invite-only] [--no-badge] [--mcp-origin HTTPS_ORIGIN]\naptllm setup --all --update-pins [--dry-run]\naptllm setup --all --reconcile [--dry-run]\naptllm setup --all [--enable-push] [--public NAME ... | --private] [--dry-run]\naptllm [--challenge NAME] setup SOLUTION min|max [INPUT ...] --command JSON_ARGV [--include TRACKED_DIR] [--manifest-only] [--dry-run]";
 function badge(name) {
   const label = name === "default" ? "Take the challenge" : "Improve " + name;
   const width = label.length * 8 + 96;
@@ -789,6 +789,8 @@ function workflowCoverage(content, names, required = false, specs = [], hosted =
   const supportedPin = generated?.pin ?? validationPin;
   if (supportedPin !== validationPin)
     console.error("Previous Action and sender. Preview aptllm setup --all --update-pins --dry-run.");
+  if (generated?.fixedBudget)
+    console.error("This workflow shares five minutes across all reports. Preview delivery timeouts and a job summary with aptllm setup --all --reconcile --dry-run.");
   if (marker) {
     if (!generated?.designated.length || generated.manual)
       issues.push("review public challenge markers and push trigger against the generated workflow");
@@ -806,6 +808,24 @@ function workflowCoverage(content, names, required = false, specs = [], hosted =
   const checkouts = [...reporter.matchAll(/^          repository: aptllm\/aptllm-cli\r?\n          ref: (\S+)/gm)];
   if (checkouts.length !== 1 || checkouts[0][1] !== pin)
     issues.push("review the reporter pin alongside the Action");
+  // Read hosted and challenge together. A stale hosted requirement fails in
+  // the Action even if the manifest names still match exactly.
+  const selectionIssues = [];
+  for (const step of evaluate.split(/^      - /m).slice(1)) {
+    if (!/uses:[ \t]*aptllm\/aptllm-cli@/.test(step)) continue;
+    const name = step.match(/^          challenge:[ \t]*["']?([a-z0-9-]+)/m)?.[1] ?? "unnamed step";
+    const inputs = step.split(/\r?\n/).filter(line => /^ +hosted:/.test(line));
+    const expected = hosted ? "true" : "false";
+    const value = inputs[0]?.match(/^          hosted:\s*(["']?)(true|false)\1\s*(?:#.*)?$/)?.[2];
+    if (inputs.length > 1 || (inputs.length ? value !== expected : hosted))
+      selectionIssues.push(name);
+  }
+  if (selectionIssues.length) {
+    const affected = selectionIssues.join(", ");
+    issues.push(hosted
+      ? 'Require hosted: "true" for ' + affected + ' to enforce aptllm.hosted.json'
+      : 'Stale hosted input for ' + affected + ' without aptllm.hosted.json. Restore the reviewed selection or explicitly review all local challenges');
+  }
   // Inspect only the generated literal inputs. Never rewrite customized steps.
   for (const [job, key] of [["evaluate", "challenge"], ["report", "APTLLM_CHALLENGE"]]) {
     const lines = content.split(/\r?\n/);
@@ -815,8 +835,6 @@ function workflowCoverage(content, names, required = false, specs = [], hosted =
       if (/^  \S/.test(lines[i])) break;
       const prefix = "          " + key + ":";
       if (!lines[i].startsWith(prefix)) continue;
-      if (hosted && job === "evaluate" && lines[i+1] !== '          hosted: "true"')
-        issues.push("require hosted selection on each evaluation");
       const match = /^\s*(["']?)([\w.-]+)\1\s*(?:#.*)?$/.exec(lines[i].slice(prefix.length));
       if (match) found.push(match[2]);
       else issues.push(job + " has a nonliteral " + key);
@@ -828,7 +846,10 @@ function workflowCoverage(content, names, required = false, specs = [], hosted =
     for (const name of names) if (!found.includes(name)) issues.push(job + " missing " + name);
   }
   if (!issues.length) return;
-  const message = "Review aptllm-report.yml (" + issues.join(", ") + "). Preview with aptllm setup --all --dry-run.";
+  const repair = generated
+    ? "Preview with aptllm setup --all --reconcile --dry-run."
+    : "Review custom steps manually against aptllm setup --all --dry-run.";
+  const message = "Review aptllm-report.yml (" + issues.join(", ") + "). " + repair;
   if (required) throw Error(message);
   console.error(message);
 }
@@ -904,11 +925,13 @@ function repositorySetup(root, dryRun, options) {
   const normalized = before?.replaceAll("\r\n", "\n");
   const previous = generatedWorkflow(normalized);
   const updating = !!options["update-pins"];
-  const editing = !!(updating || options.public || options.private || options["enable-push"]);
-  if (updating && (!previous || (before.includes("\r\n") && normalized.replaceAll("\n", "\r\n") !== before)))
-    throw Error("Pin updates require a recognized generated workflow with consistent line endings. Review custom workflows manually.");
+  const editing = !!(updating || options.reconcile || options.public || options.private || options["enable-push"]);
+  if ((updating || options.reconcile) && !previous)
+    throw Error("Use an existing generated workflow with --update-pins or --reconcile. Review customized workflows manually.");
+  if (editing && before?.includes("\r\n") && normalized.replaceAll("\n", "\r\n") !== before)
+    throw Error("Preserving mixed line endings. Review the workflow manually.");
   if (editing && !updating && previous && previous.pin !== validationPin)
-    throw Error("Preview aptllm setup --all --update-pins --dry-run and update both pins before changing triggers or designations.");
+    throw Error("Preview aptllm setup --all --update-pins --dry-run and apply the pin update before changing the job list, triggers or designations.");
   if (options.public && options.private)
     throw Error("Choose either --public NAME for each designated challenge or --private.");
   if (options.public && (new Set(options.public).size !== options.public.length ||
@@ -921,15 +944,19 @@ function repositorySetup(root, dryRun, options) {
     (previous?.designated ?? []).filter(name => names.includes(name));
   if (designated.length && manual)
     throw Error("Manual dispatch cannot publish. Review setup --all --enable-push with your --public selections and --dry-run first.");
-  const content = workflowContent(names, specs, manual, !!selection, designated);
-  if (updating && content !== previous.current)
-    throw Error("Workflow coverage, runtime or selection changed. Review setup --all --dry-run and reconcile these changes separately.");
+  const proposed = workflowContent(names, specs, manual, !!selection, designated);
+  // Keep the exact reviewed steps for a pin update, even if the working tree
+  // already describes another selection, runtime or set of public names.
+  const content = updating ? previous.current : proposed;
+  const jobNames = updating ? previous.names : names;
+  const publicNames = updating ? previous.designated : designated;
   if (!editing) workflowCoverage(before, names, false, specs, !!selection);
   const changing = normalized !== content;
   if (changing) protectBenchmarks(root, [workflow]);
-  const removed = (previous?.designated ?? []).filter(name => !designated.includes(name));
+  const removed = (previous?.designated ?? []).filter(name => !publicNames.includes(name));
   if (!dryRun && before !== undefined && changing) {
-    if (!editing) throw Error("Preserving " + workflow + ". Review setup --all --dry-run and reconcile changes.");
+    if (!editing) throw Error("Preserving " + workflow + ". Review " +
+      (previous ? "aptllm setup --all --reconcile --dry-run." : "custom steps manually against aptllm setup --all --dry-run."));
     const target = join(root, workflow);
     const temp = target + "." + randomUUID() + ".tmp";
     const next = before.includes("\r\n") ? content.replaceAll("\n", "\r\n") : content;
@@ -948,11 +975,18 @@ function repositorySetup(root, dryRun, options) {
   }
   return [
     dryRun ? "Preview only" : before === undefined ? "Created " + workflow : changing ? "Updated " + workflow : "Already configured",
-    "Challenges: " + names.join(", "),
+    "Challenges: " + jobNames.join(", "),
+    ...(jobNames.length > 1 ? [
+      "Report job timeout: " + (updating && previous.fixedBudget ? 5 : reportMinutes(jobNames.length)) + " minutes.",
+    ] : []),
+    ...(updating && content !== proposed ? [
+      "Only the paired pins are in scope. Before merging, review the current catalog and reporting steps separately with aptllm setup --all --reconcile --dry-run.",
+      "Current catalog: " + names.join(", "),
+    ] : []),
     estimate,
     ...(removed.length ? ["Public updates stop for " + removed.join(", ") +
       ". Repeat --public NAME for every challenge to keep sharing. Existing results remain visible until withdrawn."] : []),
-    ...(names.length < available.length ? ["Selected by aptllm.hosted.json. Remaining challenges stay local."] : []),
+    ...(names.length < available.length && (!updating || content === proposed) ? ["Selected by aptllm.hosted.json. Remaining challenges stay local."] : []),
     ...(specs.some(s => s.evaluate.datasets) ? [
       "Prepare pinned datasets and set APTLLM_DATA_DIR in the evaluate job before measuring. The Action never downloads data.",
     ] : []),
@@ -960,8 +994,8 @@ function repositorySetup(root, dryRun, options) {
     manual
       ? "Manual dispatch only. Set APTLLM_PLATFORM_ORIGIN after linking to enable reporting."
       : "Set the repository variable APTLLM_PLATFORM_ORIGIN after linking to enable default branch reporting.",
-    designated.length
-      ? "Public designation: " + designated.join(", ") + ". Each benchmark still needs workspace approval and an eligible push report."
+    publicNames.length
+      ? "Public designation: " + publicNames.join(", ") + ". Each benchmark still needs workspace approval and an eligible push report."
       : "Private reporting only. A passing workflow does not publish a result.",
     ...(options.private ? ["Withdraw previously shared results separately in your workspace."] : []),
     ...(dryRun ? editing ? [workflowDiff(workflow, normalized, content)] : ["Proposed " + workflow, content] : []),
@@ -979,6 +1013,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       private: { type: "boolean" },
       "enable-push": { type: "boolean" },
       "update-pins": { type: "boolean" },
+      reconcile: { type: "boolean" },
       "manifest-only": { type: "boolean" },
       "invite-only": { type: "boolean" },
       "mcp-origin": { type: "string" },
@@ -992,16 +1027,17 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       help: { type: "boolean" },
     },
   });
-  if (values.help) return usageText + "\nUse --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
+  if (values.help) return usageText + "\nUse --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
   if (values.all) {
     const allowed = values["update-pins"]
       ? ["all", "dry-run", "update-pins"]
+      : values.reconcile ? ["all", "dry-run", "reconcile"]
       : ["all", "dry-run", "enable-push", "public", "private"];
     if (selected || positionals.length || Object.keys(values).some(k => !allowed.includes(k)))
       throw Error(usageText);
     return repositorySetup(root, values["dry-run"], values);
   }
-  if (values.public || values.private || values["enable-push"] || values["update-pins"]) throw Error(usageText);
+  if (values.public || values.private || values["enable-push"] || values["update-pins"] || values.reconcile) throw Error(usageText);
   const manifestOnly = values["manifest-only"];
   const inviteOnly = values["invite-only"];
   if (inviteOnly && (manifestOnly || values["no-badge"] || positionals.length))
