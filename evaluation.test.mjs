@@ -1460,6 +1460,72 @@ test("invitations protect all benchmarks, including local-only and shared inputs
   assert.equal(invite().status, 0);
 });
 
+test("invitations preserve confirmation files across the whole repository", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  const held = path => ({...spec, confirmation: {flag: "--confirm", inputs: [path]}});
+  mkdirSync(join(cwd, "challenges/second"), {recursive:true});
+  write("README.md", "Held out\r\n");
+  write("aptllm.hosted.json", '["second"]');
+  const second = "challenges/second/aptllm.json";
+  const invite = (...args) => run("--challenge", "second", "setup", "--invite-only", ...args);
+  for (const [owner, path] of [
+    ["second", "README.md"], ["default", "readme.MD"],
+    ["second", ".github/aptllm/second.md"], ["default", ".github/aptllm/second.svg"],
+  ]) {
+    write("aptllm.json", JSON.stringify(owner === "default" ? held(path) : spec));
+    write(second, JSON.stringify(owner === "second" ? held(path) : spec));
+    for (const flags of [["--dry-run"], []]) {
+      const result = invite(...flags);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, new RegExp("is benchmark data for " + owner));
+      assert.match(result.stderr, /No files changed.*aptllm --challenge second guide/);
+      assert.equal(existsSync(join(cwd, ".github")), false);
+      assert.equal(readFileSync(join(cwd, "README.md"), "utf8"), "Held out\r\n");
+    }
+    assert.equal(run("--challenge", "second", "guide").status, 0);
+  }
+  // No need to fetch a different challenge's private test set for an invitation.
+  write("aptllm.json", JSON.stringify(held("unavailable.txt")));
+  const result = invite();
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("setup checks confirmation inputs before creating manifests or changing CI", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  const protect = inputs => write("aptllm.json", JSON.stringify({
+    ...spec, confirmation: {flag: "--confirmation", inputs},
+  }));
+  const path = ".github/workflows/aptllm-report.yml";
+  const manifest = "challenges/new/aptllm.json";
+  protect([manifest, path]);
+  const add = run("--challenge", "new", "setup", "cost.txt", "score.mjs", "min", "--manifest-only");
+  assert.equal(add.status, 1);
+  assert.match(add.stderr, /aptllm.json is benchmark data for default/);
+  assert.equal(existsSync(join(cwd, manifest)), false);
+  assert.match(run("setup", "--all", "--dry-run").stderr, /aptllm-report.yml is benchmark data/);
+  assert.equal(run("setup", "--all").status, 1);
+  assert.equal(existsSync(join(cwd, path)), false);
+  mkdirSync(join(cwd, ".github/workflows"), {recursive:true});
+  const old = workflowContent(["default"], [spec], true, false)
+    .replaceAll(validationPin, "cc618ebb5e8263656eace9076e7e0b882a9be758");
+  write(path, old);
+  assert.match(run("setup", "--all", "--update-pins").stderr, /aptllm-report.yml is benchmark data/);
+  assert.equal(readFileSync(join(cwd, path), "utf8"), old);
+});
+
+test("an unreadable confirmation path list stops setup before any changes", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  for (const inputs of ["README.md", ["private/../secret.txt"], [null]]) {
+    write("aptllm.json", JSON.stringify({...spec, confirmation:{flag:"--confirm", inputs}}));
+    const result = run("setup", "--invite-only");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /confirmation inputs.*default.*No files changed/);
+    assert.doesNotMatch(result.stderr, /secret.txt/);
+    assert.equal(existsSync(join(cwd, ".github")), false);
+    assert.equal(existsSync(join(cwd, "README.md")), false);
+  }
+});
+
 test("setup protects new manifests and workflow changes before writing any output", t => {
   const {cwd, run, write, spec} = stagedProject(t);
   const path = ".github/workflows/aptllm-report.yml";

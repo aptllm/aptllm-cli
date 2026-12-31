@@ -342,7 +342,7 @@ Open the benchmark link from a live report to copy its README badge and contribu
 
 For a local invitation in a repository with several challenges, check for `--invite-only` in setup help. Preview `aptllm --challenge NAME setup --invite-only --dry-run` and remove the last flag to add its guide and badge to the README. This leaves your existing CI, manifests and sharing unchanged.
 
-If your README is part of a benchmark, run `aptllm --challenge NAME guide` and copy the Markdown to a contribution page outside the benchmark inputs. This works without writing a file. Use `--no-badge` when setting up a new challenge. In builds with `--update-pins`, setup checks planned changes against every challenge, including local-only challenges and shared input lists. Resolve any reported conflict before applying the preview.
+If your README is part of a benchmark, run `aptllm --challenge NAME guide` and copy the Markdown to a contribution page outside the benchmark inputs. This works without writing a file. Use `--no-badge` when setting up a new challenge. Setup checks planned writes against every challenge, including local-only challenges, shared lists and `confirmation.inputs`. Review the preview first. On older versions that do not check confirmation files, use `guide` and keep the README, workflow and invitation files separate from held-out data.
 
 ### Preview the exact changes
 

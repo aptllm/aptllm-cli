@@ -643,7 +643,8 @@ function challengeDefinition(root, raw) {
     declaration = [shared,bytes];
     config.sharedList = shared;
   }
-  return {config, declaration};
+  // Keep held-out files out of development staging and the benchmark hash.
+  return {config, declaration, confirmationInputs: manifest.confirmation?.inputs};
 }
 
 // Read declarations, including shared lists, without staging other projects'
@@ -655,20 +656,24 @@ function protectBenchmarks(root, outputs, selected, proposed) {
   if (proposed) names.add(selected);
   const conflicts = [];
   for (const name of names) {
-    let spec;
+    let definition;
     try {
-      if (name === selected) spec = proposed;
+      if (name === selected) definition = proposed;
       else {
         const manifest = posix.join(folder(name), "aptllm.json");
         const raw = readInput(root, manifest, 1048576, "Manifest exceeds 1 MiB");
-        spec = challengeDefinition(root, raw.toString("utf8")).config;
+        definition = challengeDefinition(root, raw.toString("utf8"));
       }
     } catch {
       throw Error("Cannot check the manifest or shared list for " + name +
         ". Run aptllm --challenge " + name + " check before setup. No files changed.");
     }
+    const spec = definition.config;
+    const held = confirmationSchema.shape.inputs.safeParse(definition.confirmationInputs);
+    if (!held.success)
+      throw Error("Check confirmation inputs for " + name + " in its manifest. No files changed.");
     const paths = [
-      ...editableFiles(spec), ...spec.inputs, spec.sharedList,
+      ...editableFiles(spec), ...spec.inputs, spec.sharedList, ...held.data,
       ...(spec.proposalInputs ?? []), ...(spec.evaluate.datasets ?? []).map(d => d.path),
       spec.volunteer?.cases, spec.volunteer?.corpus, spec.volunteer?.queries, spec.volunteer?.confirmation,
     ];
@@ -687,7 +692,7 @@ function protectBenchmarks(root, outputs, selected, proposed) {
 }
 
 function inspectChallenge(root, raw) {
-  const {config, declaration} = challengeDefinition(root, raw);
+  const {config, declaration, confirmationInputs} = challengeDefinition(root, raw);
   if (!Array.isArray(config.evaluate)) {
     const profile = config.evaluate;
     if (profile.result && (config.criteria || config.seeds)) throw Error("A native result selector requires scalar scoring");
@@ -720,7 +725,7 @@ function inspectChallenge(root, raw) {
   if (total > 8388608 || Buffer.byteLength(raw) > 1048576)
     throw Error("Challenge exceeds GitHub sync limits");
   const pin = fingerprint(config, fixtures);
-  return { config, paths, pin, candidate, fixtures, declaration };
+  return { config, paths, pin, candidate, fixtures, declaration, confirmationInputs };
 }
 // Expand only explicitly selected tracked files. Store literal paths so
 // hosted and offline evaluations hash exactly the same inputs.
@@ -1098,7 +1103,8 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   }
   const raw = original ?? files.get(manifest);
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
-  const { config, pin, fixtures, candidate } = inspectChallenge(root, raw);
+  const definition = inspectChallenge(root, raw);
+  const { config, pin, fixtures, candidate } = definition;
   stagingHints(root, config);
   if (!manifestOnly && !inviteOnly && !noWorkflow) {
     const workflow = ".github/workflows/aptllm-report.yml";
@@ -1272,7 +1278,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       else appends.push({ path, before, after });
     }
   }
-  protectBenchmarks(root, [...files.keys(), ...appends.map(item => item.path)], name, config);
+  protectBenchmarks(root, [...files.keys(), ...appends.map(item => item.path)], name, definition);
   for (const {path} of appends) {
     if (lstatSync(join(root, path)).nlink > 1)
       throw Error("Preserving hard-linked " + path + ". Copy aptllm --challenge " + name + " guide to a separate contribution page.");
