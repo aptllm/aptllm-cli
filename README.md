@@ -158,6 +158,8 @@ For a structured brief use `aptllm --challenge NAME guide --json`. It describes 
 
 With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
 
+To follow a report, run `aptllm --challenge NAME guide --expect-benchmark SHA256` with the fingerprint from that report. The text guide keeps it in the next commands and the request you can copy to an agent. If you use v0.13.0, repeat `--expect-benchmark SHA256` yourself on each command. For local discovery, use `guide --json` to inspect the fingerprint and compare it with a trusted reference before adopting it.
+
 Use `aptllm --challenge NAME compare --base HEAD --dry-run` to see which inputs changed and whether the solutions are identical before running the evaluator. This preview reads local files and Git history. It does not check dataset availability or run tests. Review the project’s own correctness checks before accepting a score gain. Both commands require CLI 0.6.0 or later.
 
 By default both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.

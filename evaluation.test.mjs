@@ -1643,6 +1643,29 @@ test("an accepted score is an optional local check under the exact measured rule
   assert.notEqual(run("--challenge","default","check","--guard-score","7").status,0);
 });
 
+test("a reviewed guide keeps the expected benchmark in every next step and the agent request", t => {
+  const { run, ok } = stagedProject(t);
+  const hash = ok("check").benchmark;
+  const prefix = "aptllm --challenge default --expect-benchmark " + hash;
+  const guide = run("--challenge", "default", "guide", "--expect-benchmark=" + hash);
+  assert.equal(guide.status, 0, guide.stderr);
+  for (const step of ["check`", "check --validate`", "check --validate --reject FILE",
+                      "baseline", "compare --base HEAD --dry-run", "compare --base HEAD --repeat 3 --progress"]) {
+    assert.ok(guide.stdout.includes(prefix + " " + step), step);
+  }
+  assert.doesNotMatch(guide.stdout, /aptllm --challenge default (?!--expect-benchmark )/);
+  const handoff = guide.stdout.split("\n").find(line => line.startsWith("> Read "));
+  assert.ok(handoff.includes(prefix));
+  assert.match(handoff, /stop if the benchmark changes/i);
+  const discovery = run("guide");
+  assert.equal(discovery.status, 0, discovery.stderr);
+  assert.ok(guide.stdout.includes("Matched benchmark fingerprint · `" + hash + "`"));
+  assert.equal(discovery.stdout, run("--challenge", "default", "guide").stdout);
+  assert.ok(!discovery.stdout.includes(hash));
+  assert.doesNotMatch(discovery.stdout, /--expect-benchmark/);
+  assert.deepEqual(ok(...prefix.split(" ").slice(1), "guide", "--json"), ok("guide", "--json"));
+});
+
 test("a pinned contributor command stops before executing changed rules", t=>{
   const { cwd, write, run, ok }=stagedProject(t);
   const hash=ok("check").benchmark;
@@ -1652,7 +1675,7 @@ test("a pinned contributor command stops before executing changed rules", t=>{
   assert.equal(ok(...pin,"guide","--json").benchmark,hash);
   const marker=join(cwd,"ran");
   write("test.mjs",'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+',"ran");');
-  for(const args of [["check"],["check","--validate"],["baseline"],["guide","--json"],["compare","--base","HEAD"]]){
+  for(const args of [["check"],["check","--validate"],["check","--validate","--reject","cost.txt"],["baseline"],["guide"],["guide","--json"],["compare","--base","HEAD"]]){
     const p=run(...pin,...args);
     assert.notEqual(p.status,0);
     assert.match(p.stderr,/benchmark changed/i);
