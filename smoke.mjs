@@ -55,6 +55,7 @@ try {
       "bin/zod.mjs",
       "bin/supervise.mjs",
       "bin/measurements.mjs",
+      "bin/solvers.mjs",
       "bin/review.mjs",
       "bin/workflow.mjs",
       "kit/aptllm-evaluate.mjs",
@@ -95,6 +96,7 @@ try {
       GITHUB_TOKEN: "sentinel",
     });
   assert.equal(cli("--version").trim(), pack.version);
+  assert.match(cli("solvers","--help"), /--strategy DIR/);
   // An unrelated project without Git metadata, supported source extensions,
   // a package manager, or GitHub integration.
   {

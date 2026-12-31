@@ -165,13 +165,31 @@ Run `aptllm --challenge NAME guide` to see the manifest, editable files, scoring
 
 For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits command arguments and file contents. File names, identifiers and metric labels can still be private. A task with mandatory validation uses CLI comparisons. Older workers can skip the gate even when they accept the manifest. Verify the working solution and an expected rejection before trusting a gain. For other tasks, compatibility describes the manifest shape. Check the installed [runner](https://github.com/aptllm/aptllm-runner#choose-an-execution-path), current revision, data and toolchain before trying a campaign. Use the CLI for paired edits to working files.
 
-With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
+With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `solvers`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
 
 To follow a report, run `aptllm --challenge NAME guide --expect-benchmark SHA256` with the fingerprint from that report. The text guide keeps it in the next commands and the request you can copy to an agent. If you use v0.13.0, repeat `--expect-benchmark SHA256` yourself on each command. For local discovery, use `guide --json` to inspect the fingerprint and compare it with a trusted reference before adopting it.
 
 For three pairs, preview `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress --dry-run`. Include `--expect-benchmark SHA256` for a report. Adjust the repeat count to your budget before previewing. Check the changed inputs and whether the solutions are identical. This preview reads local files and Git history. It does not check dataset availability or run tests. Run the project tests and [measure the reviewed plan](#run-the-comparison-you-reviewed).
 
 By default both sides of `compare` use the working tree evaluator. If a refactor changes an internal signature, prefer testing through a stable public interface. If you need an adapter, create a separately named challenge and use the same adapter for both revisions. Include any conversion costs in the measurement and report the new fingerprint separately.
+
+### Find a solver for a numeric challenge
+
+Keep the evaluator fixed and try a different search method. Run `aptllm --challenge NAME guide` first. For an open, single-file numeric policy on a declared grid, the guide can point to committed strategies. The structured brief includes `solverDiscovery` with the directory and number of dimensions when the adapter fits.
+
+```sh
+aptllm --challenge NAME solvers
+aptllm --challenge NAME solvers --strategy DIR
+aptllm --challenge NAME --expect-benchmark SHA256 solvers --strategy DIR --expect-solver DIGEST
+```
+
+Use the first command to look under `solvers/` in the project. Use the second to check a particular directory, including one in another trusted Git checkout. Use the last to recheck both the benchmark and method. Replace NAME, DIR, SHA256 and DIGEST with the challenge, local directory, reviewed development fingerprint and reviewed solver digest. Check both full commit IDs separately. An unchanged digest can span revisions.
+
+- Commit `strategy.js` and `challenges/tuning/policy.json` together in a solver directory. Keep each file within 256 KiB. For discovery, use a single directory name of up to 64 letters, digits, dots, underscores or hyphens, starting with a letter or digit. With more than 32 directories, choose one explicitly. Keep both files separate from the solution, scorer and held-out inputs.
+- Review the JSON locally. It omits code, policy settings, absolute checkout paths and command arguments. Directory names, digests and revisions can still be sensitive. The method digest matches the Bun adapter's SHA-256 of the JSON array containing the trimmed strategy source and parsed policy. Formatting alone can leave it unchanged.
+- This is a static check. It verifies committed files and grid shape without running a method, loading held-out examples or fetching anything. Review the proposal code, limits, runtime and worker support before running anything. Older workers require a checkout root and explicit bounds. For mandatory validation, use `check --validate` and CLI comparisons.
+
+Compare two distinct methods with fresh histories, matching baselines and equal evaluation and time limits. Include failed attempts. Reserve confirmation for the selected candidate. Report its confirmed score separately from the time and evaluations spent finding it. See [the solver skill](https://github.com/aptllm/skills/tree/e27b470c06b3c14f65b8e7848a9a08cf7332a73b/skills/aptllm-solver) for the proposal format and review steps.
 
 ### Measure a signature change with two adapters
 

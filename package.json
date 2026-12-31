@@ -16,6 +16,7 @@
     "bin/zod.mjs",
     "bin/supervise.mjs",
     "bin/measurements.mjs",
+    "bin/solvers.mjs",
     "bin/review.mjs",
     "bin/workflow.mjs",
     "kit/aptllm-evaluate.mjs",

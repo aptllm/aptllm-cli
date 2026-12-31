@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "./zod.mjs";
 import { runEvaluator, diagnostic } from "./supervise.mjs";
+import { discover, usage as solverUsage } from "./solvers.mjs";
 import { reviewNote, summarize } from "./measurements.mjs";
 import { diffReview, reviewer } from "./review.mjs";
 import { workflowContent, reportMinutes, validationPin, needsValidationAction, generatedWorkflow, workflowDiff } from "./workflow.mjs";
@@ -1590,7 +1591,8 @@ var help = `aptllm --challenges-dir DIR --challenge NAME check|baseline|compare 
 aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
 aptllm list                            List installed challenges
 aptllm [--challenge NAME] guide [--json]  Print a contributor guide or structured brief without writing files
-aptllm --challenge NAME --expect-benchmark SHA256 check|guide|baseline|compare   Stop on changed rules
+aptllm [--challenge NAME] solvers [--strategy DIR]  Inspect committed numeric solvers without running them
+aptllm --challenge NAME --expect-benchmark SHA256 check|guide|solvers|baseline|compare   Stop on changed rules
 aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER   Check the accepted score
 aptllm inspect-results BASE WORKING --pointer /path --direction min|max  Inspect unverified local JSON reports
 aptllm schema                          Print JSON Schema for aptllm.json
@@ -1748,7 +1750,8 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
   const paired = confirmation && new Set(names.map(p => p.toLowerCase())).size === names.length;
   // Shape compatibility alone can direct agents to workers that skip the gate.
   // Keep these tasks on the CLI until validation is enforced for every proposal.
-  const simple = !guard && !spec.validate && !spec.sharedList && Array.isArray(spec.evaluate) && !spec.seeds;
+  const simple = !guard && !spec.validate && !spec.sharedList && Array.isArray(spec.evaluate) &&
+    !spec.seeds && (raw.confirmation === undefined || paired);
   const bunSearch = simple && (spec.propose || grid) && names.length <= 129;
   const rustSearch = simple && name !== "default" && grid?.array && paired &&
     !spec.criteria && !spec.subjects && !spec.receiptSchema &&
@@ -1761,6 +1764,7 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
     mode:guard ? "guard" : grid ? "tuning" : "edit",
     confirmation:paired ? { flag:confirmation.flag, guards:guards.map(g=>g.metric) } : null,
     runners:{ bun:bunSearch ? paired ? "paired" : "development" : "use-cli", rust:rustSearch ? "paired" : "use-cli" },
+    ...(grid && bunSearch && {solverDiscovery:{directory:"solvers",dimensions:raw.bounds.length}}),
     prerequisites:spec.validate
       ? "Use the CLI for mandatory validation. Older workers can skip the test. Review the test and prove it rejects a shortcut before comparing scores."
       : "Static assessment only. Inspect runtime, required files and runner version on a trusted checkout.",
@@ -1775,6 +1779,9 @@ function briefSummary(b, command) {
       (b.validation === "declared" ? " and six validations." : "."),
     "Manifest compatibility · Bun runner " + kind[b.runners.bun] + " · Rust worker " + kind[b.runners.rust] + ".",
     b.prerequisites,
+    ...(command && b.solverDiscovery ? [
+      "Inspect committed numeric strategies without running code with `" + command + " solvers`.",
+    ] : []),
     "Use the CLI for edited files. Runners use committed files. Verify validation support before starting a campaign.",
     ...(command && b.confirmation ? [
       "For one selected change, run `" + command + " compare --base HEAD --confirm --dry-run` to preview the confirmation rules.",
@@ -2294,8 +2301,8 @@ async function main() {
   const command = args.shift();
   const expected = flags.get("expect-benchmark");
   if (expected && (!selected || !/^[a-f0-9]{64}$/.test(expected) ||
-      !["check", "baseline", "compare", "guide"].includes(command)))
-    throw Error("Use --expect-benchmark with a full lowercase fingerprint, --challenge NAME and check, baseline, compare or guide.");
+      !["check", "baseline", "compare", "guide", "solvers"].includes(command)))
+    throw Error("Use --expect-benchmark with a full lowercase fingerprint, --challenge NAME and check, baseline, compare, guide or solvers.");
   let limit;
   if (command === "baseline" && args.includes("--guard-score")) {
     if (!expected || args.length !== 2 || args[0] !== "--guard-score")
@@ -2303,7 +2310,7 @@ async function main() {
     limit = scoreLimit(args[1]);
     args.splice(0);
   }
-  if (selected && !["check","baseline","compare","setup","guide","try"].includes(command))
+  if (selected && !["check","baseline","compare","setup","guide","try","solvers"].includes(command))
     throw Error("--challenge does not apply to " + (command ?? "this command"));
   const root = process.cwd();
   const reject = [];
@@ -2344,6 +2351,7 @@ async function main() {
       readFileSync(new URL("../package.json", import.meta.url), "utf8"),
     ).version;
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) {
+    if (command === "solvers") return solverUsage;
     if (command === "guide") return [
       "aptllm [--challenge NAME] guide [--json]",
       "aptllm --challenge NAME guide --expect-benchmark SHA256 [--json]",
@@ -2542,6 +2550,23 @@ async function main() {
     for (const { name, spec, benchmark, candidate, fixtures } of plans)
       results.push(await evaluate(root, name, spec, benchmark, command === "check" ? checkMode : command, candidate, fixtures));
     return results;
+  }
+  if (command === "solvers") {
+    const name = choose(root,selected ?? projectGuide(root,challengeNames(root)).starter);
+    const {spec,benchmark,raw,candidate,fixtures} = inspect(name);
+    requireBenchmark(benchmark,expected);
+    const descriptor = JSON.parse(raw);
+    const brief = challengeBrief(name,spec,descriptor,candidate,benchmark);
+    const manifest = readInput(root,brief.manifest,1048576,"Manifest too large");
+    if (!manifest.equals(Buffer.from(raw))) throw Error("Review the challenge manifest again.");
+    const files = [[brief.manifest,manifest],[spec.solution,candidate[0]],...fixtures];
+    if (files.slice(1).some(([path]) => path.toLowerCase() === brief.manifest.toLowerCase()))
+      throw Error("Keep the manifest separate from the solution and fixed inputs.");
+    const measured = bytes => ({bytes,executable:executable.has(bytes)});
+    return discover(args,{
+      brief, spec, raw:descriptor,
+      fixed:new Map(files.map(([path,bytes]) => [path,measured(bytes)])),
+    }, (dir,path,max) => measured(readInput(dir,path,max,"File too large")));
   }
   const guideJSON = command === "guide" && args.length === 1 && args[0] === "--json";
   if (args.length && !guideJSON) throw Error(help);

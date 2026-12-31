@@ -11,6 +11,8 @@ import {
   rmSync,
   existsSync,
   readFileSync,
+  renameSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2442,4 +2444,230 @@ test("a contribution guide previews the same three pairs that the user reviews a
   assert.equal(actual.counts.improved, 3);
   write("cost.txt", "5");
   refusedPlan(run(...exact));
+});
+
+function gridProject(t) {
+  const p = stagedProject(t);
+  const {cwd,spec,write,commit} = p;
+  mkdirSync(join(cwd,"challenges/duration"), {recursive:true});
+  const save = () => write("challenges/duration/aptllm.json", JSON.stringify(spec));
+  const add = (dir, source, policy) => {
+    mkdirSync(join(cwd,dir,"challenges/tuning"), {recursive:true});
+    write(join(dir,"strategy.js"),source);
+    write(join(dir,"challenges/tuning/policy.json"),policy);
+  };
+  delete spec.validate;
+  Object.assign(spec,{bounds:[[1,10,1]], confirmation:{flag:"--confirm"},
+    propose:["no-private-program","private-proposal"],proposalInputs:["propose.mjs"]});
+  write("cost.txt","[7]");
+  write("propose.mjs","throw Error('Never run this');");
+  save();
+  commit();
+  const args=["--challenge","duration","solvers"];
+  return {...p,save,add,args};
+}
+
+test("solver discovery matches the committed adapter digest without exposing code, points or policy", t => {
+  const {cwd,add,write,commit,run,ok,args} = gridProject(t);
+  const pin=ok("--challenge","duration","check").benchmark;
+  assert.match(run("--challenge","duration","guide","--expect-benchmark",pin).stdout,
+    new RegExp("aptllm --challenge duration --expect-benchmark "+pin+" solvers"));
+  const empty=ok(...args);
+  assert.deepEqual(empty.solvers,[]);
+  assert.match(empty.next,/--strategy DIR/);
+  const source="  throw Error('private-solver-body');\n";
+  const policy='[1, "sensitive-policy"]\n';
+  const digest=createHash("sha256").update(JSON.stringify([source.trim(), JSON.parse(policy)])).digest("hex");
+  add("solvers/sweep",source,policy);
+  assert.deepEqual(ok(...args).solvers,[],"Untracked methods must stay out of discovery");
+  commit();
+  const result=ok(...args,"--expect-benchmark",pin);
+  assert.equal(result.benchmark,pin);
+  assert.equal(result.challenge,"duration");
+  assert.equal(result.reference,"project-proposer");
+  assert.equal(result.dimensions,1);
+  assert.equal(result.confirmation,"declared");
+  assert.equal(result.solvers.length,1);
+  const [solver]=result.solvers;
+  assert.equal(solver.digest,digest);
+  assert.equal(solver.directory,"solvers/sweep");
+  assert.equal(solver.revision,execFileSync("git",["rev-parse","HEAD"],{cwd,encoding:"utf8"}).trim());
+  assert.equal(result.revision,solver.revision);
+  assert.equal(solver.layout,"subdirectory");
+  assert.match(result.next,/review/i);
+  assert.doesNotMatch(JSON.stringify(result),/private-|sensitive-|no-private|cwd|cost\.txt|propose\.mjs|\[7\]/);
+  assert.equal(existsSync(join(cwd,".aptllm")),false);
+  write("solvers/sweep/strategy.js",source+"// working edit");
+  const drift=run(...args);
+  assert.notEqual(drift.status,0);
+  assert.match(drift.stderr,/solver files|working tree/i);
+  assert.equal(drift.stdout,"");
+  assert.equal(execFileSync("git",["diff","--name-only"],{cwd,encoding:"utf8"}).trim(),"solvers/sweep/strategy.js");
+});
+
+test("solver discovery supports independent checkouts, catches method drift and never loads a strategy", t => {
+  const {args,run,ok,spec,save,commit}=gridProject(t);
+  delete spec.propose;
+  delete spec.proposalInputs;
+  delete spec.confirmation;
+  save();
+  commit();
+  const other=stagedProject(t);
+  mkdirSync(join(other.cwd,"challenges/tuning"),{recursive:true});
+  other.write("strategy.js","throw Error('not-for-execution')");
+  const policy="challenges/tuning/policy.json";
+  other.write(policy,'{"setting":"sensitive-policy"}');
+  other.commit();
+  const request=[...args,"--strategy",other.cwd];
+  const result=ok(...request);
+  assert.equal(result.reference,"choose-another-solver");
+  assert.equal(result.confirmation,"undeclared");
+  assert.equal(result.solvers[0].layout,"checkout-root");
+  assert.notEqual(result.solvers[0].revision,result.revision);
+  const pin=result.solvers[0].digest;
+  assert.match(pin,/^[a-f0-9]{64}$/);
+  assert.deepEqual(ok(...request,"--expect-solver",pin),result);
+  assert.doesNotMatch(JSON.stringify(result),/not-for-execution|sensitive-policy|aptllm validation/);
+  other.write(policy,"[2]");
+  other.commit();
+  const stale=run(...request,"--expect-solver",pin);
+  assert.equal(stale.status,1);
+  assert.equal(stale.stdout,"");
+  assert.match(stale.stderr,/solver changed/i);
+  assert.notEqual(ok(...request).solvers[0].digest,pin);
+  for (const args of [["--expect-solver",pin],["--strategy",""],["--strategy",other.cwd,"--strategy",other.cwd],
+    ["--strategy",other.cwd,"--expect-solver","1234"],["--run"],["--publish"],["other"]])
+    assert.equal(run("--challenge","duration","solvers",...args).status,1);
+  assert.match(run("solvers","--help").stdout,/without running/i);
+});
+
+test("solver discovery stops before inspecting unrelated checkouts or stale challenge inputs", t => {
+  const {args,ok,run,spec,commit,write,save,cwd}=gridProject(t);
+  const pin=ok("--challenge","duration","check").benchmark;
+  const stale=run(...args,"--strategy","missing-private-path","--expect-benchmark",pin.replace(/^./,s=>s==="f"?"e":"f"));
+  assert.equal(stale.status,1);
+  assert.match(stale.stderr,/benchmark changed/i);
+  assert.doesNotMatch(stale.stderr,/missing-private-path/);
+  spec.validate=["private-validation"];
+  save();
+  const blocked=run(...args,"--strategy","missing-private-path");
+  assert.equal(blocked.status,1);
+  assert.match(blocked.stderr,/mandatory validation/i);
+  assert.doesNotMatch(blocked.stderr,/missing-private-path|private-validation/);
+  delete spec.validate;
+  spec.status="guard";
+  save();
+  assert.match(run(...args).stderr,/use the CLI|guard/i);
+  delete spec.status;
+  spec.bounds=[[1,6,1]];
+  save();
+  assert.match(run(...args).stderr,/grid/i);
+  spec.bounds=[[1,10,1]];
+  spec.confirmation.inputs=["holdout.txt"];
+  write("holdout.txt","reserved");
+  save();
+  commit();
+  for (const [path,edit] of [["cost.txt","[6]"],["score.mjs","changed"],["propose.mjs","changed"],
+    ["challenges/duration/aptllm.json", JSON.stringify({...spec, timeoutMs:5100})]]) {
+    write(path,edit);
+    const result=run(...args);
+    assert.equal(result.status,1);
+    assert.match(result.stderr,/commit|checkout/i);
+    assert.equal(result.stdout,"");
+    commit();
+  }
+  // Discovery can check a committed path without opening held-out examples.
+  renameSync(join(cwd,"holdout.txt"),join(cwd,"reserved.txt"));
+  assert.equal(ok(...args).confirmation,"declared");
+  commit();
+  assert.match(run(...args).stderr,/commit|checkout/i);
+});
+
+test("solver discovery refuses malformed or ambiguous packages without printing their contents",t=>{
+  const {add,write,commit,args,run,cwd}=gridProject(t);
+  const failure=(pattern=/solver files/i)=>{
+    const res=run(...args);
+    assert.equal(res.status,1);
+    assert.match(res.stderr,pattern);
+    assert.doesNotMatch(res.stderr,/sensitive|aptllm validation/);
+    assert.equal(res.stdout,"");
+  };
+  add("solvers/grid","// sensitive","{sensitive}");
+  commit();
+  failure();
+  write("solvers/grid/challenges/tuning/policy.json","[2]");
+  write("solvers/grid/strategy.js"," ");
+  commit();
+  failure();
+  write("solvers/grid/strategy.js","x".repeat(262145));
+  commit();
+  failure();
+  write("solvers/grid/strategy.js","x");
+  add("solvers/copy","x\n","[ 2 ]");
+  commit();
+  failure(/duplicate solver/i);
+  assert.equal(existsSync(join(cwd,".aptllm")),false);
+});
+
+test("solver discovery ignores docs and requires matching runner support for the search path",t=>{
+  const {args,ok,run,spec,save,add,commit,write,cwd}=gridProject(t);
+  mkdirSync(join(cwd,"solvers/docs"),{recursive:true});
+  write("solvers/docs/README.md","Not an algorithm");
+  add("solvers/main","// implementation","[1]");
+  commit();
+  const listing=ok(...args);
+  assert.equal(listing.inspection,"static");
+  assert.equal(listing.solvers.length,1);
+  const selected=ok(...args,"--strategy","solvers/main");
+  assert.equal(selected.solvers[0].digest,listing.solvers[0].digest);
+  assert.equal(selected.solvers[0].layout,"subdirectory");
+  const guide=()=>ok("--challenge","duration","guide","--json");
+  assert.deepEqual(guide().solverDiscovery,{directory:"solvers",dimensions:1});
+  spec.confirmation.flag="unrecognized";
+  save();
+  assert.equal(guide().solverDiscovery,undefined);
+  assert.equal(guide().runners.bun,"use-cli");
+  assert.doesNotMatch(run("--challenge","duration","guide").stdout,/duration solvers/);
+  assert.equal(run(...args).status,1);
+});
+
+test("solver discovery refuses a redirected policy even when the contents match", {skip:process.platform==="win32"},t=>{
+  const {args,add,commit,run,cwd,write}=gridProject(t);
+  add("solvers/main","// source","[1]");
+  commit();
+  const target=join(cwd,"solvers/main/challenges/tuning/policy.json");
+  renameSync(target,target+".saved");
+  symlinkSync(target+".saved",target);
+  assert.match(run(...args).stderr,/solver files/i);
+  write("other.json","[1]");
+  commit();
+  assert.match(run(...args).stderr,/solver files/i);
+});
+
+test("solver files cannot double as holdouts, editable files or scoring inputs",t=>{
+  const {args,run,spec,save,commit,add}=gridProject(t);
+  const dir="solvers/main";
+  add(dir,"// private", "[1]");
+  spec.confirmation.inputs=[dir+"/challenges/tuning/policy.json"];
+  save();
+  commit();
+  const refuse=()=>{
+    for (const request of [args,[...args,"--strategy",dir]]) {
+      const result=run(...request);
+      assert.equal(result.status,1);
+      assert.match(result.stderr,/separate.*solver|solver.*separate/i);
+      assert.equal(result.stdout,"");
+    }
+  };
+  refuse();
+  delete spec.confirmation.inputs;
+  spec.inputs.push(dir+"/strategy.js");
+  save();
+  commit();
+  refuse();
+  spec.inputs.pop();
+  spec.solution=dir+"/challenges/tuning/policy.json";
+  save();
+  commit();
+  refuse();
 });
