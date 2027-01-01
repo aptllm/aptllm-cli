@@ -18,6 +18,7 @@
     "bin/measurements.mjs",
     "bin/solvers.mjs",
     "bin/review.mjs",
+    "bin/change-review.mjs",
     "bin/workflow.mjs",
     "kit/aptllm-evaluate.mjs",
     "kit/aptllm-report.yml",

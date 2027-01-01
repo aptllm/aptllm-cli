@@ -1,8 +1,15 @@
 # AptLLM CLI and GitHub Action
 
-**Measure your change before you commit.** In a project with a trusted benchmark, edit the solution and run `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress`. Replace NAME with a name from `aptllm list`. Both sides run the current evaluator. HEAD supplies the committed solution and the working tree includes unstaged edits. Matching solution hashes mean the measured bytes are identical. Check `changedModes` for executable flag changes. Share the scores, hashes and any changed inputs in your pull request.
+**Find out whether a change is worth merging.** Compare your edit with a Git commit, check that the improvement holds up on separate inputs and give a reviewer the commands to repeat the decision. Local use needs no account.
 
-Keep benchmark rules, tests and review decisions in your repository. You need Node.js 24+, npm and your evaluator's own toolchain. No AptLLM token or platform checkout is needed to measure a result.
+[Install the CLI](#install) with Node.js 24+ and npm. Work in a trusted checkout with your project's toolchain and no secrets.
+
+- **Join a project.** Run `aptllm list` at the repository root. Pick a name and run `aptllm --challenge NAME guide` to see what you can edit. These commands run no project code.
+- **Compare one edit.** Run `aptllm --challenge NAME compare --base HEAD --repeat 3 --progress --dry-run`. Inspect the budget and files, run the project's tests and use the returned `plan.command` once. Both sides use the working evaluator. HEAD supplies the committed solution. Unstaged edits count.
+- **Make a decision.** For an open challenge with a separate confirmation step, [review the selected edit](#review-one-selected-edit) before asking someone else to [repeat the decision](#reproduce-a-review-in-another-checkout). Use a combined review or separate comparisons. Reserve confirmation for one change.
+- **Bring your own benchmark.** Start with [a test](#start-with-a-test) and [preview setup](#preview-a-benchmark-you-already-run) before writing files.
+
+Matching solution hashes mean the measured bytes are identical. Check `changedModes` for executable flag changes. Review scores, warnings, hashes and changed inputs before including them in a pull request.
 
 [Validate an existing challenge PR](https://github.com/aptllm/aptllm-cli/blob/main/REVIEW.md) from a clean checkout, including when an agent cannot write to the original repository.
 
@@ -159,13 +166,37 @@ aptllm --challenge latency setup src/kernel.py min tests/check.py bench.py \
 
 Review the proposed manifest, README link, validation steps and optional manual workflow together. Use `--no-workflow` for a local guide and badge without touching CI. If the README itself affects scoring, use `--manifest-only` and copy `aptllm --challenge latency guide` to a separate page. Preview first, then remove `--dry-run` only for the files you intend to write. Review `git diff` and new files before committing. The preview cannot prove that a command runs or that the benchmark rejects invalid changes.
 
+### Reserve a final check
+
+If the same evaluator can switch workloads, keep the final inputs separate from development. For example, a Python evaluator could read one file for development and a second file only when the CLI appends `--confirm`. In that mode it must print the score and any guard metrics, such as accuracy in `metrics.accuracy`. Test the switch yourself.
+
+```sh
+aptllm --challenge latency setup src/kernel.py min tests/check.py bench.py data/dev.csv \
+  --command '["python3","-I","-B","bench.py"]' \
+  --validate '["python3","-I","-B","tests/check.py"]' \
+  --holdout data/final.csv --confirm-guard accuracy:max:0.01 \
+  --metric "Milliseconds" --manifest-only --dry-run
+```
+
+- Repeat `--holdout PATH` for up to 16 files, at most 8 MiB combined. Leave them out of the ordinary input list. Folder expansion through `--include` skips the named files. Commit only data you have permission to share.
+- For an evaluator that accepts `--confirmation`, add `--confirm-flag=--confirmation`. For a built-in split without extra files, use `--confirm-flag=--confirm`. Keep both switches out of the ordinary command.
+- Repeat `--confirm-guard METRIC:DIRECTION[:TOLERANCE]` for secondary checks. Use `min` or `max`. Tolerance is an absolute loss in that metric's units and defaults to zero. Here a drop in accuracy greater than 0.01 blocks a gain in speed.
+
+With these options, setup checks the local files and prints separate development and confirmation fingerprints. It runs no evaluator. Verify both, review the proposed manifest and remove `--dry-run` to write it. With `try` the same options reserve the split but run only development. Old clients may lack these options. Check `aptllm setup --help` first.
+
+Staging keeps held-out files out of the development directory. It cannot isolate untrusted code or prove that two workloads differ. Run in a trusted, isolated environment, keep the final data out of search, and [review one selected edit](#review-one-selected-edit).
+
 ## Give an agent a local task
 
 Run `aptllm --challenge NAME guide` to see the manifest, editable files, scoring direction and local commands for a configured challenge. Start with the static file check. Review the test and evaluator before running project code. Record a baseline before editing. The guide also includes a copyable agent request. It works with custom CI and manifest-only setup and leaves your repository, workflows and agent instructions untouched.
 
-For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits command arguments and file contents. File names, identifiers and metric labels can still be private. A task with mandatory validation uses CLI comparisons. Older workers can skip the gate even when they accept the manifest. Verify the working solution and an expected rejection before trusting a gain. For other tasks, compatibility describes the manifest shape. Check the installed [runner](https://github.com/aptllm/aptllm-runner#choose-an-execution-path), current revision, data and toolchain before trying a campaign. Use the CLI for paired edits to working files.
+For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits evaluator and test arguments and file contents. File names, identifiers and metric labels can still be private. A task with mandatory validation uses CLI comparisons. Older workers can skip the gate even when they accept the manifest. Verify the working solution and an expected rejection before trusting a gain. For other tasks, compatibility describes the manifest shape. Check the installed [runner](https://github.com/aptllm/aptllm-runner#choose-an-execution-path), current revision, data and toolchain before trying a campaign. Use the CLI for paired edits to working files.
 
-With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `solvers`, `baseline` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
+The `previews` object gives an agent a choice of dry runs against HEAD. Use `compare` for three development pairs. Where supported, choose `review` for three pairs plus one conditional confirmation, or `confirm` if you already measured development. Each entry has `argv` and a `budget` with maximum measurement and validation counts. A declared validator is required in the suggested combined review. An invalid confirmation declaration leaves `previews` empty.
+
+Pass the chosen `argv` as literal arguments without a shell. Previewing checks the current benchmark against the brief. Inspect the returned plan and verify the base, edit, confirmation fingerprint and budget with the owner. The brief does not check Git history or the availability of held-out files. A preview is not permission to run a measurement.
+
+With an agreed fingerprint, use `aptllm --challenge NAME check --expect-benchmark SHA256`. Replace SHA256 with the full lowercase value. The same option on `guide`, `solvers`, `baseline`, `review` and `compare` stops before executing project commands if the working fingerprint differs. Check the commit separately. The fingerprint excludes the solution and does not cover every aspect of the environment or confirmation. A pinned comparison requires a common evaluator. Recheck correct behavior and all guards before crediting a gain.
 
 To follow a report, run `aptllm --challenge NAME guide --expect-benchmark SHA256` with the fingerprint from that report. The text guide keeps it in the next commands and the request you can copy to an agent. If you use v0.13.0, repeat `--expect-benchmark SHA256` yourself on each command. For local discovery, use `guide --json` to inspect the fingerprint and compare it with a trusted reference before adopting it.
 
@@ -240,6 +271,34 @@ With CLI 0.14.0 or later, choose the base, repeat count and case settings first.
 The command resolves the base to a commit and includes `--expect-plan`. That fingerprint covers the challenge, manifest, staged files and executable modes, evaluator choices, repeat count and case reporting. If any of them change, the CLI stops before validation or scoring. Preview again and review the change. Progress, JSON and Markdown output can change without affecting the measurements. In the completed JSON, verify that `planFingerprint` matches `plan.fingerprint` from the preview.
 
 The fingerprint checks local inputs. Review the project, dependencies, hardware and runtime separately. You can still run exploratory comparisons directly.
+
+## Review one selected edit
+
+Use this for an **open** challenge with separate confirmation. Choose the edit and the smallest useful gain before seeing the confirmation result. For uncommitted edits use HEAD. For a committed edit choose the earlier commit. In a checkout you trust, start with a preview.
+
+```sh
+aptllm --challenge NAME review --base HEAD --require-validation --dry-run
+```
+
+1. Check the resolved base, benchmark and solution hashes, confirmation rules, warnings and budget. If the project supplies pins, add `--expect-benchmark SHA256` for development and `--expect-confirmation SHA256` for the separate confirmation rules. Use the respective full fingerprints. The preview runs no project commands. Use `--repeat 1` through `--repeat 20` to choose the development budget and `--min-gain NUMBER` for a minimum absolute improvement in score units.
+2. Run the returned `plan.command` once, or launch `plan.argv` directly without a shell. Save stdout and check the exit status. The default budget is three development pairs and at most one confirmation pair, up to eight measurements and eight validations. Project code runs with your permissions. Keep secrets out of the environment.
+3. Check `outcome`, each pair, the guards and the diff. Every pair must strictly improve, meet the minimum gain and avoid losing on any declared criterion. A blocked development check skips confirmation. A blocked decision exits 1 with JSON. A stale plan or execution error can exit without a receipt. A preview is never an acceptance decision.
+
+The plan binds both phases and the review policy. If the files change, inspect the change before previewing again. Remove `--require-validation` only when you have separate correctness checks and understand that a project without a validator will report `undeclared`. Use `compare` for exploration, repeatability and regression guards.
+
+The `markdown` field gives a pull request summary from that same run. Inspect names, scores and hashes before sharing. Include the environment, project test results and failed attempts. Local evidence cannot certify correctness, independence or statistical significance. Keep confirmation data out of tuning and arrange an independent rerun.
+
+### Reproduce a review in another checkout
+
+Use the same CLI build and check out the exact edit. Inspect the code, toolchain and environment first. Copy the `reproduce.command` from the original JSON or its Markdown summary. This `--dry-run` preview checks the base, edit, benchmark, confirmation inputs and policy before any measurements. Treat the command and source as untrusted until reviewed.
+
+Run the new `plan.command` once in an isolated checkout without secrets. Use `plan.argv` for automation. Keep the complete `--reproduce` argument. The run compares the development scores, declared metrics, seed results and validation status before it spends a confirmation pair. If those match and development passes, it also compares the confirmation scores and guards.
+
+- `matched` means the recorded measurements match exactly. Read `outcome` separately. Repeating a blocked review still exits with status 1.
+- `different` blocks the review with status 1. Inspect the pairs and environment. Use repeated `compare` runs on development inputs for noisy measurements. Never tune against confirmation data.
+- A plan mismatch or execution error stops the command. Check the exit status and diagnostic before looking for a JSON report.
+
+The fingerprints cover the review evidence. They do not authenticate the author, capture the machine or prove the evaluator is trustworthy.
 
 ## Confirm the selected change
 
@@ -528,6 +587,10 @@ bun install --frozen-lockfile --ignore-scripts
 bun --no-env-file check.mjs
 ```
 ## Validation before measurement
+
+Use `validate` for required tests and `confirmation.guards` for held-out checks. A field such as `validation` does not declare a test. Unknown top-level fields stop measurement in this version. Keep custom annotations in `metadata` or in fields prefixed with `x-`. The CLI also accepts `$schema` and solver `bounds`. These annotations cannot add scoring rules.
+
+Compare the manifest with the checks your installed CLI and pinned Action actually perform. Older versions can ignore unknown fields. Require a known bad edit to fail before trusting a new workflow. Check the exit status, each pair and every guard in JSON before citing a summary.
 
 Validation and regression guards require CLI 0.10.0 or later. Review the CLI and Action revision before adopting these fields. Older clients may ignore them. Check for `validate` in `aptllm schema` and require `check --validate` in your own CI.
 

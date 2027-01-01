@@ -13,6 +13,7 @@ import { parseArgs } from "node:util";
 import { z } from "./zod.mjs";
 import { runEvaluator, diagnostic } from "./supervise.mjs";
 import { discover, usage as solverUsage } from "./solvers.mjs";
+import { pairBudget, reviewChange } from "./change-review.mjs";
 import { reviewNote, summarize } from "./measurements.mjs";
 import { diffReview, reviewer } from "./review.mjs";
 import { workflowContent, reportMinutes, validationPin, needsValidationAction, generatedWorkflow, workflowDiff } from "./workflow.mjs";
@@ -312,7 +313,7 @@ function list(root) {
     let spec;
     try { spec = JSON.parse(readFileSync(join(root, path), "utf8")); }
     catch { throw Error("Cannot read valid JSON from " + path); }
-    const { title, metric, direction, solution } = spec;
+    const { title, metric, direction, solution } = parseChallenge(spec);
     return { name, title, metric, direction, solution, status:challengeStatus.optional().parse(spec.status) ?? "open", validation:spec.validate ? "pending" : "undeclared" };
   });
 }
@@ -617,9 +618,18 @@ function readInput(root, path, max, message) {
     closeSync(fd);
   }
 }
+// Zod strips unknown properties. Check first so a typo cannot drop a gate.
+function parseChallenge(manifest) {
+  const allowed = configSchema.shape;
+  const extras = ["$schema", "metadata", "bounds", "confirmation"];
+  if (manifest && Object.keys(manifest).some(key =>
+    !Object.hasOwn(allowed, key) && !extras.includes(key) && !key.startsWith("x-")))
+    throw Error("Unknown challenge field. Use validate for tests and confirmation.guards for held-out checks. Move custom annotations into metadata or an x- field.");
+  return configSchema.parse(manifest);
+}
 function challengeDefinition(root, raw) {
   const manifest = JSON.parse(raw);
-  const config = configSchema.parse(manifest);
+  const config = parseChallenge(manifest);
   const command = config.evaluate.command ?? config.evaluate;
   // Reject the switch before running any development command, even in check
   // or a dry run. The manifest alone declares when to append it.
@@ -731,6 +741,7 @@ function inspectChallenge(root, raw, name, {manifest = posix.join(folder(name), 
   const pin = fingerprint(config, fixtures);
   return { config, paths, pin, candidate, fixtures, declaration, confirmation };
 }
+const sensitivePath = /(?:^|\/)(?:\.env(?:\..*)?|credentials|secrets?)(?:\/|$)|\.(?:key|pem|p12|pfx)$/i;
 // Expand only explicitly selected tracked files. Store literal paths so
 // hosted and offline evaluations hash exactly the same inputs.
 function trackedInputs(root, selectors, editable) {
@@ -749,7 +760,7 @@ function trackedInputs(root, selectors, editable) {
     if (!result.stdout) throw Error("No tracked files matched " + selector);
     for (const file of result.stdout.split("\0")) {
       if (!file || editable.has(file)) continue;
-      if (/(?:^|\/)(?:\.env(?:\..*)?|credentials|secrets?)(?:\/|$)|\.(?:key|pem|p12|pfx)$/i.test(file))
+      if (sensitivePath.test(file))
         throw Error("Sensitive path in --include. Narrow the selection.");
       checkPath(root, file);
       files.add(file);
@@ -757,6 +768,60 @@ function trackedInputs(root, selectors, editable) {
   }
   return [...files].sort();
 }
+const setupConfirmationOptions = {
+  holdout: { type: "string", multiple: true },
+  "confirm-flag": { type: "string", multiple: true },
+  "confirm-guard": { type: "string", multiple: true },
+};
+const setupConfirmationHelp = [
+  "Reserve separate measurements with --holdout PATH (repeat up to 16 times). --include skips those files.",
+  "The evaluator must switch to confirmation when the CLI appends --confirm. For a different switch use --confirm-flag=--confirmation. For a built-in split, set --confirm-flag=--confirm without files.",
+  "Repeat --confirm-guard METRIC:min|max[:TOLERANCE] to require secondary metrics on confirmation. For example, --confirm-guard accuracy:max:0.01.",
+].join("\n");
+
+function proposedConfirmation(values) {
+  if (
+    !Object.keys(setupConfirmationOptions).some((key) =>
+      Object.hasOwn(values, key),
+    )
+  )
+    return;
+  const flags = values["confirm-flag"] ?? ["--confirm"];
+  if (flags.length !== 1 || !["--confirm", "--confirmation"].includes(flags[0]))
+    throw Error(
+      "Use --confirm-flag=--confirm or --confirm-flag=--confirmation once.",
+    );
+  const inputs = (values.holdout ?? []).map((value) =>
+    value.replace(/^\.\//, ""),
+  );
+  if (
+    !confirmationSchema.shape.inputs.safeParse(inputs).success ||
+    inputs.some((path) => sensitivePath.test(path))
+  )
+    throw Error(
+      "Use --holdout for up to 16 repository files. Keep sensitive files out of benchmarks.",
+    );
+  const seen = new Set();
+  const guards = (values["confirm-guard"] ?? []).map((value) => {
+    const [metric, direction, limit = "0", ...rest] = value.split(":");
+    if (
+      rest.length ||
+      !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(metric) ||
+      !["min", "max"].includes(direction) ||
+      seen.has(metric)
+    )
+      throw Error(
+        "Use one --confirm-guard METRIC:min|max[:TOLERANCE] per metric. For example, --confirm-guard accuracy:max:0.01.",
+      );
+    seen.add(metric);
+    const tolerance = scoreLimit(limit, "--confirm-guard");
+    if (tolerance < 0)
+      throw Error("Use a nonnegative tolerance for --confirm-guard.");
+    return { metric, direction, tolerance };
+  });
+  return { flag: flags[0], inputs, guards };
+}
+
 function proposedChallenge(root, name, positionals, values) {
   const [solution, ...rest] = positionals.map(path => path.replace(/^\.\//,""));
   const evaluator = values.command === undefined ? rest.shift() : undefined;
@@ -776,7 +841,8 @@ function proposedChallenge(root, name, positionals, values) {
   const explicit = command ? extra : [evaluator, ...extra];
   const editable = (values.editable ?? []).map(path => file.parse(path.replace(/^\.\//, "")));
   if (editable.length > 15) throw Error("Use --editable for up to 15 additional files.");
-  const targets = new Set([solution, ...editable]);
+  const confirmation = proposedConfirmation(values);
+  const targets = new Set([solution, ...editable, ...(confirmation?.inputs ?? [])]);
   const expanded = trackedInputs(root, values.include, targets);
   const inputs = [...explicit, ...expanded.filter(path => !explicit.includes(path))];
   if (inputs.length > 64) throw Error("Selected " + inputs.length + " fixed inputs. Narrow the selection to 64 or fewer.");
@@ -788,6 +854,7 @@ function proposedChallenge(root, name, positionals, values) {
     direction, solution, inputs,
     ...(validate && {validate}),
     ...(values.status !== undefined && {status:challengeStatus.parse(values.status)}),
+    ...(confirmation && { confirmation }),
     ...runtime,
   };
 }
@@ -1049,10 +1116,11 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       status: { type: "string" },
       include: { type: "string", multiple: true },
       editable: { type: "string", multiple: true },
+      ...setupConfirmationOptions,
       help: { type: "boolean" },
     },
   });
-  if (values.help) return usageText + "\nUse --no-workflow to add a challenge with a local README badge and guide while leaving CI alone. Use --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nRepeat --editable PATH for up to 15 other files contributors may change. --include skips these paths. Keep tests and evaluators fixed.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.";
+  if (values.help) return usageText + "\nUse --no-workflow to add a challenge with a local README badge and guide while leaving CI alone. Use --invite-only on an existing challenge to add its README invitation without changing CI. setup --all respects aptllm.hosted.json when present. Repeat --public NAME for the complete list of designated steps. --private removes all designations. Neither changes workspace approval. Use --enable-push to expand a manual workflow. Preview changes with --dry-run. Use setup --all --update-pins on its own to update just the Action and reporting revisions. Preview changes to an existing generated workflow separately with setup --all --reconcile --dry-run. This preserves triggers and keeps existing public designations for names still included.\nRepeat --editable PATH for up to 15 other files contributors may change. --include skips these paths. Keep tests and evaluators fixed.\nNew manifests also accept --validate JSON_ARGV and --status open|guard. Include test files as fixed inputs.\n" + setupConfirmationHelp;
   if (values.all) {
     const allowed = values["update-pins"]
       ? ["all", "dry-run", "update-pins"]
@@ -1080,7 +1148,7 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   const [solution] = positionals;
   if (
     positionals.length === 1 ||
-    (!solution && (values.title || values.metric || values.command !== undefined || values.validate !== undefined || values.status !== undefined || values.include || values.editable))
+    (!solution && (values.title || values.metric || values.command !== undefined || values.validate !== undefined || values.status !== undefined || values.include || values.editable || Object.keys(setupConfirmationOptions).some(k => Object.hasOwn(values, k))))
   )
     throw Error(usageText);
   const name =
@@ -1109,6 +1177,11 @@ function setupRepository(root, selected, args, cli = "aptllm") {
   if (!raw) throw Error("Missing " + manifest + ". Use " + usageText);
   const definition = inspectChallenge(root, raw, name);
   const { config, pin, fixtures, candidate } = definition;
+  // Only creation explicitly requests a new local confirmation identity.
+  // Existing manifests, workflow review and try do not load these files.
+  const confirmationPin = solution && definition.confirmation
+    ? prepareConfirmation(root, config, confirmationRule(config, definition, manifest), pin, fixtures).fingerprint
+    : undefined;
   stagingHints(root, config);
   if (!manifestOnly && !inviteOnly && !noWorkflow) {
     const workflow = ".github/workflows/aptllm-report.yml";
@@ -1325,13 +1398,15 @@ function setupRepository(root, selected, args, cli = "aptllm") {
       ? ["Proposed .github/workflows/aptllm-report.yml", files.get(".github/workflows/aptllm-report.yml")]
       : []),
     ...(values["dry-run"] && solution
-      ? ["Proposed " + manifest, JSON.stringify(config, null, 2)]
+      ? ["Proposed " + manifest, raw.trimEnd()]
       : []),
     ...(values["dry-run"] ? [
       "Fixed inputs: " + fixtures.length + "/64, " + fixtures.reduce((n, [, bytes]) => n + bytes.length, 0) + " bytes",
       ...fixtures.map(([path, bytes]) => "  " + bytes.length + " bytes  " + path),
     ] : []),
     "Benchmark " + pin,
+    ...(confirmationPin ? ["Confirmation " + confirmationPin,
+      "Check that the evaluator switches workloads. Reserve confirmation for the selected edit."] : []),
     "Review " + manifest + (manifestOnly ? "" : inviteOnly || noWorkflow ? " and the local guide" : " and the workflow") + ". No evaluator was run.",
     "Local check: " + cli + " --challenge " + name + " baseline",
     ...(manifestOnly || inviteOnly || noWorkflow ? [] : ["Private reporting only. For public CI, review aptllm setup --all --enable-push --public " + name + " --dry-run and approve the benchmark in your workspace.",
@@ -1462,7 +1537,7 @@ function scanManifest(dir, name, review, allowed) {
   try {
     const path = posix.join(folder(name),"aptllm.json");
     if (allowed && !allowed.has(path)) return {};
-    const spec = configSchema.parse(JSON.parse(readInput(dir,path,1048576,"Too large")));
+    const spec = parseChallenge(JSON.parse(readInput(dir,path,1048576,"Too large")));
     let inputs = spec.inputs;
     if (!Array.isArray(inputs)) {
       if (allowed && !allowed.has(inputs.shared)) return {status:spec.status ?? "open"};
@@ -1604,21 +1679,45 @@ function measure(data, result) {
 // main
 var trialUsage =
   "aptllm [--challenge NAME] try SOLUTION EVALUATOR min|max [INPUT ...] [--editable PATH ...] [--metric TEXT] [--title TEXT]\naptllm [--challenge NAME] try SOLUTION min|max [INPUT ...] --command JSON_ARGV [--editable PATH ...] [--include TRACKED_DIR]";
-var help = `aptllm --challenges-dir DIR --challenge NAME check|baseline|compare   Use one local manifest
-aptllm scan [PATH] [--include-ignored] Find challenges and benchmark files without executing code
-aptllm list                            List installed challenges
-aptllm [--challenge NAME] guide [--json]  Print a contributor guide or structured brief without writing files
-aptllm [--challenge NAME] solvers [--strategy DIR]  Inspect committed numeric solvers without running them
-aptllm --challenge NAME --expect-benchmark SHA256 check|guide|solvers|baseline|compare   Stop on changed rules
-aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER   Check the accepted score
-aptllm inspect-results BASE WORKING --pointer /path --direction min|max  Inspect unverified local JSON reports
-aptllm schema                          Print JSON Schema for aptllm.json
-aptllm try --help                      Run a trusted benchmark before installing files
-aptllm setup --all --dry-run           Preview one workflow for existing challenges\naptllm [--challenge NAME] setup --help Preview or install GitHub tooling
-aptllm check --all [--report-only NAME,NAME] [--require-workflow] Validate manifests and check generated workflow coverage\naptllm check|baseline --only NAME,NAME Select a subset of local challenges\naptllm check|baseline --group NAME    Select a group from aptllm.project.json\naptllm baseline --all                  Run every trusted local challenge\naptllm [--challenge NAME] check         Validate a manifest and its files
-aptllm [--challenge NAME] baseline      Execute a trusted evaluator locally
-aptllm [--challenge NAME] compare --base REV --confirm   Check one selected change on confirmation inputs
-aptllm [--challenge NAME] compare --help Compare local edits with a Git revision`;
+var help = `AptLLM · Test changes against a repository benchmark
+Run from the repository root. Local use needs no account.
+
+Start here · no project code runs
+  aptllm list                          Find challenge names
+  aptllm --challenge NAME guide         See editable files and first steps
+  aptllm --challenge NAME guide --json  Get preview arguments and run budgets
+  aptllm --challenge NAME check         Check the manifest and local files
+  aptllm scan [PATH] [--include-ignored]  Look for existing benchmarks
+  aptllm [--challenge NAME] solvers [--strategy DIR]  Inspect committed solvers
+
+Measure in a trusted checkout without secrets
+  aptllm [--challenge NAME] check --validate   Run a declared correctness test
+  aptllm [--challenge NAME] baseline           Measure the current solution
+  aptllm [--challenge NAME] compare --base HEAD --repeat 3 --dry-run
+    Preview three pairs against the committed solution. Inspect the plan first.
+  aptllm [--challenge NAME] review --base REV --dry-run
+    Preview one edit and confirm only if all three development pairs pass.
+    Use review --help for --min-gain, --require-validation and --reproduce.
+  aptllm [--challenge NAME] compare --base REV --confirm --dry-run
+    Preview confirmation separately if you already compared the edit.
+  aptllm [--challenge NAME] compare --help    See comparison and output options
+
+Set up a project
+  aptllm [--challenge NAME] setup --help    Start with a trusted command
+  aptllm try --help                        Test it before writing files
+  aptllm setup --all --dry-run             Preview one GitHub workflow
+  aptllm schema                            Print JSON Schema for aptllm.json
+
+Select work and verify results
+  aptllm --challenge NAME --expect-benchmark SHA256 check|guide|solvers|baseline|compare|review
+  aptllm --challenge NAME --expect-benchmark SHA256 baseline --guard-score NUMBER
+  aptllm --challenges-dir DIR --challenge NAME check|baseline|compare
+  aptllm check --all [--report-only NAME,NAME] [--require-workflow]
+  aptllm baseline --all                    Run every trusted local challenge
+  aptllm check|baseline --only NAME,NAME    Choose specific challenges
+  aptllm check|baseline --group NAME        Use a group in aptllm.project.json
+  aptllm inspect-results BASE WORKING --pointer /path --direction min|max
+    Inspect unverified local JSON reports.`;
 // Presentation hints live outside the measurement and workflow contracts.
 function projectGuide(root, names, required = false) {
   const path = join(root, "aptllm.project.json");
@@ -1654,7 +1753,7 @@ function projectGuide(root, names, required = false) {
 function orientation(root, name, project) {
   const path = posix.join(folder(name), "aptllm.json");
   checkPath(root, path);
-  const spec = configSchema.parse(JSON.parse(readFileSync(join(root,path),"utf8")));
+  const spec = parseChallenge(JSON.parse(readFileSync(join(root,path),"utf8")));
   return {
     name,
     ...project.challenges?.[name],
@@ -1791,6 +1890,26 @@ function challengeBrief(name, spec, raw, candidate, benchmark) {
       : "Static assessment only. Inspect runtime, required files and runner version on a trusted checkout.",
   };
 }
+// Only static, alternative previews. An agent still needs to inspect the
+// resolved base and confirmation rules, then use the returned plan verbatim.
+function guidePreviews(brief) {
+  if (brief.confirmationError) return {};
+  const prefix = ["aptllm", "--challenge", brief.challenge, "--expect-benchmark", brief.benchmark];
+  const declared = brief.validation === "declared";
+  const build = (command, development, confirmation, ...options) => ({
+    argv: [...prefix, command, "--base", "HEAD", ...options, "--dry-run"],
+    budget: pairBudget(development, confirmation, declared),
+  });
+  const previews = {
+    compare: build("compare", 3, 0, "--repeat", "3", "--progress"),
+  };
+  if (brief.confirmation) {
+    previews.confirm = build("compare", 0, 1, "--confirm");
+    if (brief.mode !== "guard")
+      previews.review = build("review", 3, 1, "--repeat", "3", ...(declared ? ["--require-validation"] : []));
+  }
+  return previews;
+}
 function briefSummary(b, command) {
   const kind = { paired:"paired search", development:"development only", "use-cli":"use CLI comparisons" };
   return [
@@ -1804,6 +1923,9 @@ function briefSummary(b, command) {
       "Inspect committed numeric strategies without running code with `" + command + " solvers`.",
     ] : []),
     "Use the CLI for edited files. Runners use committed files. Verify validation support before starting a campaign.",
+    ...(command && b.confirmation && b.mode !== "guard" ? [
+      "For one selected edit, preview `" + command + " review --base HEAD --dry-run" + (b.validation === "declared" ? " --require-validation" : "") + "`. The returned plan runs three development pairs and one confirmation pair only if all checks pass. Use this once instead of repeating the separate comparisons.",
+    ] : []),
     ...(command && b.confirmation ? [
       "For one selected change, run `" + command + " compare --base HEAD --confirm --dry-run` to preview the confirmation rules.",
       "Use the same base revision as development. Review the confirmation inputs and guards, then run this new plan once.",
@@ -1916,12 +2038,13 @@ async function trial(root, name, args) {
       status: { type: "string" },
       include: { type: "string", multiple: true },
       editable: { type: "string", multiple: true },
+      ...setupConfirmationOptions,
       help: { type: "boolean" },
     },
   });
   if (values.help)
     return (
-      trialUsage +
+      trialUsage + "\n" + setupConfirmationHelp + "\nTrial measures development only. Reserve confirmation for the selected edit." +
       `
 Run trusted code in a temporary directory. Include all fixed files. Repeat --editable PATH for up to 15 additional editable files. Use --validate JSON_ARGV and --status open|guard for tests and maintenance targets. Print only JSON such as {"score":7} to stdout. Use min for lower or max for higher.`
     );
@@ -2054,7 +2177,7 @@ async function compare(root, selected, args, localManifest, expected) {
   const confirmation = values.confirm ? prepareConfirmation(root, config,
     confirmationRule(config, descriptor, manifest), pin, fixtures) : undefined;
   if (expectedConfirmation && expectedConfirmation[0] !== confirmation.fingerprint)
-    throw Error("Confirmation changed. Review the reference and confirmation plan before measuring.");
+    throw Error("Confirmation changed. Review the reference, fixed inputs and confirmation rules before measuring.");
   if (confirmation) fixed.push(...confirmation.fixtures);
   const tree = git(["ls-tree", "-z", base, "--", ...editableFiles(config), ...fixed.map(([path]) => path)],
     "Cannot inspect base files").toString().split("\0");
@@ -2144,7 +2267,10 @@ async function compare(root, selected, args, localManifest, expected) {
       pin, basePin, values, repeat, localManifest });
     if (expectedPlan && expectedPlan[0] !== plan.fingerprint)
       throw Error("Comparison plan changed. Review the base, files and settings with --dry-run before measuring.");
-    if (values["dry-run"]) return { ...comparison, dryRun: true, plan };
+    if (values["dry-run"]) {
+      const budget = pairBudget(confirmation ? 0 : repeat, confirmation ? repeat : 0, !!config.validate);
+      return { ...comparison, dryRun: true, budget, plan };
+    }
     comparison.planFingerprint = plan.fingerprint;
   }
   // A strict guard still checks its floor. Without a change to the editable
@@ -2282,12 +2408,12 @@ function inspectResults(root, args) {
     ...difference(base.score,working.score,values.direction),
   };
 }
-function scoreLimit(value) {
+function scoreLimit(value, option = "--guard-score") {
   // Reject overflow, implicit conversions and a nonzero limit that rounds to zero.
   const limit = Number(value);
   if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value) ||
       !Number.isFinite(limit) || (limit === 0 && /[1-9]/.test(value.split(/[eE]/)[0])))
-    throw Error("Provide a finite JSON number for --guard-score.");
+    throw Error("Provide a finite JSON number for " + option + ".");
   return limit;
 }
 
@@ -2325,8 +2451,8 @@ async function main() {
   const command = args.shift();
   const expected = flags.get("expect-benchmark");
   if (expected && (!selected || !/^[a-f0-9]{64}$/.test(expected) ||
-      !["check", "baseline", "compare", "guide", "solvers"].includes(command)))
-    throw Error("Use --expect-benchmark with a full lowercase fingerprint, --challenge NAME and check, baseline, compare, guide or solvers.");
+      !["check", "baseline", "compare", "guide", "solvers", "review"].includes(command)))
+    throw Error("Use --expect-benchmark with a full lowercase fingerprint, --challenge NAME and check, baseline, compare, guide, solvers or review.");
   let limit;
   if (command === "baseline" && args.includes("--guard-score")) {
     if (!expected || args.length !== 2 || args[0] !== "--guard-score")
@@ -2334,7 +2460,7 @@ async function main() {
     limit = scoreLimit(args[1]);
     args.splice(0);
   }
-  if (selected && !["check","baseline","compare","setup","guide","try","solvers"].includes(command))
+  if (selected && !["check","baseline","compare","setup","guide","try","solvers","review"].includes(command))
     throw Error("--challenge does not apply to " + (command ?? "this command"));
   const root = process.cwd();
   const reject = [];
@@ -2381,6 +2507,8 @@ async function main() {
       "aptllm --challenge NAME guide --expect-benchmark SHA256 [--json]",
       "Print local instructions or a structured challenge brief without executing repository code.",
       "The text guide keeps the supplied fingerprint in follow-up commands.",
+      "JSON previews contain alternative dry-run arguments for an edit against HEAD and maximum run counts.",
+      "Choose one path. Inspect the actual plan before running tests or measurements.",
     ].join("\n");
     if (command === "scan") return "aptllm scan [PATH] [--include-ignored]\nFind manifests, benchmarks and possible improvements.";
     if (command === "schema") return "aptllm schema\nPrint the JSON Schema for aptllm.json.";
@@ -2416,6 +2544,11 @@ async function main() {
     const authoring = configSchema.extend({ confirmation: confirmationSchema.optional() });
     const schema = z.toJSONSchema(authoring, { io: "input" });
     schema.title = "AptLLM challenge";
+    schema.additionalProperties = false;
+    schema.patternProperties = { "^x-": {} };
+    schema.properties.$schema = { description: "Optional editor schema reference." };
+    schema.properties.metadata = { description: "Project annotations. No effect on scoring." };
+    schema.properties.bounds = { description: "Optional grid for compatible solvers. Check with the chosen runner." };
     schema.description = "Paths are relative to the repository root. Run aptllm check for file and scoring constraints.";
     Object.assign(schema.properties.solution, {
       description: "Primary editable text file. Declare additional paths in evaluate.editable.",
@@ -2440,6 +2573,9 @@ async function main() {
     return schema;
   }
   if (command === "inspect-results" && !selected) return inspectResults(root,args);
+  if (command === "review") {
+    return reviewChange(args, (options, pin) => compare(root, selected, options, undefined, pin), expected, scoreLimit);
+  }
   if (command === "compare") return compare(root, selected, args, undefined, expected);
   if (command === "try") return trial(root, selected ?? "default", args);
   if (command === "setup")
@@ -2610,7 +2746,7 @@ async function main() {
     const {spec, benchmark, candidate, raw} = inspect(name, {diagnose:guideJSON});
     requireBenchmark(benchmark, expected);
     const brief = challengeBrief(name, spec, JSON.parse(raw), candidate, benchmark);
-    if (guideJSON) return brief;
+    if (guideJSON) return { ...brief, previews: guidePreviews(brief) };
     const guidance = localGuide(name, spec, { tuning:brief.mode === "tuning", expected, author:true }) + briefSummary(brief,
       "aptllm --challenge " + name + (expected ? " --expect-benchmark " + expected : ""));
     if (name !== project.starter && !project.challenges?.[name]) return guidance;
