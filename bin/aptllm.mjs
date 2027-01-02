@@ -822,6 +822,14 @@ function proposedConfirmation(values) {
   return { flag: flags[0], inputs, guards };
 }
 
+// Accept the shell's leading ./ without changing the manifest path rules.
+function optionFile(value, option, example) {
+  const result = file.safeParse(value.replace(/^\.\//, ""));
+  if (!result.success)
+    throw Error("Use a path from the repository root for " + option + ", such as " + example + ". Use / between directories.");
+  return result.data;
+}
+
 function proposedChallenge(root, name, positionals, values) {
   const [solution, ...rest] = positionals.map(path => path.replace(/^\.\//,""));
   const evaluator = values.command === undefined ? rest.shift() : undefined;
@@ -839,7 +847,7 @@ function proposedChallenge(root, name, positionals, values) {
     catch { throw Error("--validate expects a JSON array of strings beginning with an executable"); }
   }
   const explicit = command ? extra : [evaluator, ...extra];
-  const editable = (values.editable ?? []).map(path => file.parse(path.replace(/^\.\//, "")));
+  const editable = (values.editable ?? []).map(path => optionFile(path, "--editable", "src/parser.rs"));
   if (editable.length > 15) throw Error("Use --editable for up to 15 additional files.");
   const confirmation = proposedConfirmation(values);
   const targets = new Set([solution, ...editable, ...(confirmation?.inputs ?? [])]);
@@ -2476,7 +2484,10 @@ async function main() {
         const path = args[i + (specific ? 2 : 1)];
         if (!path || path.startsWith("-") || (specific && (!target || target.startsWith("-"))) || reject.length >= 16)
           throw Error("Use --reject FILE or --reject-for EDITABLE FILE up to 16 times for one challenge.");
-        reject.push({target: specific ? file.parse(target) : undefined, path: file.parse(path)});
+        reject.push({
+          target: specific ? optionFile(target, "the editable file in --reject-for", "src/parser.rs") : undefined,
+          path: optionFile(path, specific ? "the replacement file in --reject-for" : "--reject FILE", "tests/wrong.txt"),
+        });
         args.splice(i, specific ? 3 : 2);
       } else i++;
     }
@@ -2527,6 +2538,7 @@ async function main() {
         "aptllm check --hosted [--require-workflow] [--validate]",
         "aptllm [--challenge NAME] check --validate [--reject FILE ...] [--reject-for EDITABLE FILE ...]",
         "Checks are static by default. --validate requires and runs trusted tests. --reject tests a known bad replacement for the primary solution after a passing control.",
+        "Use paths from the repository root, such as --reject tests/wrong.txt. A leading ./ is optional.",
         "--reject-for targets one declared editable path. Use up to 16 distinct replacements across both options. Each expected failure must exit 1 and print only {\"rejected\":true}.",
         "Validate manifests without running evaluators. --report-only limits workflow checks to the named challenges. --require-workflow makes missing coverage an error.",
       );
@@ -2853,7 +2865,14 @@ function mutationPlan(root, spec, candidate, controls) {
   for (const { target = spec.solution, path } of controls) {
     const index = editable.indexOf(target);
     if (index < 0) throw Error("Choose a declared editable file for --reject-for. Check " + target);
-    const bytes = readInput(root, path, 262144, "Mutation exceeds 256 KiB");
+    let bytes;
+    try {
+      bytes = readInput(root, path, 262144, "Mutation exceeds 256 KiB");
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR")
+        throw Error("Could not find " + path + ". Check the replacement file path from the repository root.");
+      throw error;
+    }
     if (bytes.includes(0) || !isUtf8(bytes) || bytes.equals(candidate[index]))
       throw Error("Use a different UTF-8 text solution for " + target);
     if (plan.some(x => x.index === index && x.bytes.equals(bytes)))

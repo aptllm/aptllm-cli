@@ -17,19 +17,22 @@ Matching solution hashes mean the measured bytes are identical. Check `changedMo
 
 ## Challenge format
 
-Version 0.14.1 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
+Version 0.15.0 uses `aptllm.json` at the repository root or `challenges/NAME/aptllm.json`. Select a named challenge with `--challenge NAME`. If you used a preview build, review the manifest paths, workflow references and `.github/aptllm-*` helpers before switching.
 
 ## Install
 
 From a fresh directory with curl, shasum, npm and Node.js 24 or later, run
 
 ```sh
-release=https://github.com/aptllm/aptllm-cli/releases/download/v0.14.1
-curl -fsSLO "$release/aptllm-cli-0.14.1.tgz" &&
+release=https://github.com/aptllm/aptllm-cli/releases/download/v0.15.0 &&
+curl -fsSLO "$release/aptllm-cli-0.15.0.tgz" &&
 curl -fsSLO "$release/SHA256SUMS" &&
-shasum -a 256 -c SHA256SUMS && npm install -g --ignore-scripts ./aptllm-cli-0.14.1.tgz
+shasum -a 256 -c SHA256SUMS &&
+npm install -g --ignore-scripts ./aptllm-cli-0.15.0.tgz &&
 aptllm --version
 ```
+
+Confirm the printed version matches the release you chose. If you see an older version, use `command -v aptllm` to check which installation your shell finds first.
 
 ## Start with a test
 
@@ -190,7 +193,7 @@ Staging keeps held-out files out of the development directory. It cannot isolate
 
 Run `aptllm --challenge NAME guide` to see the manifest, editable files, scoring direction and local commands for a configured challenge. Start with the static file check. Review the test and evaluator before running project code. Record a baseline before editing. The guide also includes a copyable agent request. It works with custom CI and manifest-only setup and leaves your repository, workflows and agent instructions untouched.
 
-For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits evaluator and test arguments and file contents. File names, identifiers and metric labels can still be private. A task with mandatory validation uses CLI comparisons. Older workers can skip the gate even when they accept the manifest. Verify the working solution and an expected rejection before trusting a gain. For other tasks, compatibility describes the manifest shape. Check the installed [runner](https://github.com/aptllm/aptllm-runner#choose-an-execution-path), current revision, data and toolchain before trying a campaign. Use the CLI for paired edits to working files.
+For a structured brief use `aptllm --challenge NAME guide --json`. It describes scope, timeout per command, validation, confirmation and runner compatibility. It omits evaluator and test arguments and file contents. File names, identifiers and metric labels can still be private. A task with mandatory validation uses CLI comparisons. Older workers can skip the gate even when they accept the manifest. Verify the working solution and an expected rejection before trusting a gain. For other tasks, compatibility describes the manifest shape. Review the [Runner prerequisites](https://github.com/aptllm/aptllm-runner#reproduce-a-benchmark) and verify the installed revision, data and toolchain before starting a search. Use the CLI for paired edits to working files.
 
 The `previews` object gives an agent a choice of dry runs against HEAD. Use `compare` for three development pairs. Where supported, choose `review` for three pairs plus one conditional confirmation, or `confirm` if you already measured development. Each entry has `argv` and a `budget` with maximum measurement and validation counts. A declared validator is required in the suggested combined review. An invalid confirmation declaration leaves `previews` empty.
 
@@ -602,7 +605,7 @@ Declare `"validate": ["python3", "-I", "-B", "tests/contract.py"]` in the manife
 2. Before admitting a challenge, add deliberately wrong replacements to the test suite. Run `aptllm check --reject tests/wrong.txt --reject tests/shortcut.txt`. Use one semantic error and one shortcut that would look good on the metric. The original must pass. For each expected failure, the validator must exit 1 and print only `{"rejected":true}` on stdout. Send diagnostics to stderr. A surviving change, ambiguous response, generic crash, missing tool or timeout fails the check. Repeat this check in project CI whenever the contract changes.
 3. Run `aptllm compare --base HEAD --repeat 3 --progress`. Every side of every pair must pass validation before scoring. A validation rejection produces a null score, an invalid pair and a nonzero exit. Baseline and Action failures withhold the result. Updating the test command or any fixed input changes the benchmark identity. Review `changedInputs` before claiming an improvement.
 
-**Checking another editable file** · `--reject FILE` replaces the primary solution. If `aptllm check --help` lists `--reject-for`, use `aptllm --challenge NAME check --reject-for src/parser.rs tests/bad-parser.txt` to target a declared editable path. Paths are relative to the repository. Combine the two options up to 16 times for one challenge. Each control runs in a fresh directory and replaces just one file, preserving its executable flag. The checkout and all other inputs stay unchanged. Use distinct UTF-8 replacements up to 256 KiB per file. Identical bytes for the same target count as a duplicate and fail the check.
+**Checking another editable file** · `--reject FILE` replaces the primary solution. If `aptllm check --help` lists `--reject-for`, use `aptllm --challenge NAME check --reject-for src/parser.rs tests/bad-parser.txt` to target a declared editable path. Use paths relative to the repository root with `/` between directories. A leading `./` is optional. Combine the two options up to 16 times for one challenge. Each control runs in a fresh directory and replaces just one file, preserving its executable flag. The checkout and all other inputs stay unchanged. Use distinct UTF-8 replacements up to 256 KiB per file. Identical bytes for the same target count as a duplicate and fail the check.
 
 Use `"status":"guard"` (or `--status guard` in setup) for a regression floor. If every criterion holds, an unchanged score ties and an improvement holds the floor. A regression in the aggregate or any criterion, including a zero-weight criterion, makes the pair `regressed` and fails the comparison. Invalid scores take precedence. For repeated measurements of identical files, a failed confirmation guard also appears as `regressed` in the Markdown counts. Account for variance in the benchmark before declaring a guard. Status defaults to `open` and does not change the benchmark fingerprint.
 

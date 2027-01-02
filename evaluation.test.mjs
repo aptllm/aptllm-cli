@@ -496,6 +496,52 @@ test("mutation checks inherit the target executable flag", {skip: process.platfo
   assert.equal(ok("check","--reject","wrong").rejected,1);
 });
 
+test("negative controls accept a leading ./ and keep duplicate checks", (t) => {
+  const { cwd, write, ok, run } = stagedProject(t);
+  mkdirSync(join(cwd, "tests"));
+  write("tests/wrong value.txt", "1");
+  const control = "./tests/wrong value.txt";
+  assert.equal(ok("check", "--reject", control).rejected, 1);
+  assert.equal(ok("check", "--reject-for", "./cost.txt", control).rejected, 1);
+  const duplicate = run("check", "--reject", control, "--reject-for", "cost.txt", control.slice(2));
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /Duplicate mutation/);
+  assert.equal(readFileSync(join(cwd, "cost.txt"), "utf8"), "7");
+});
+
+test("path errors identify the option before tests run and omit absolute paths", (t) => {
+  const { cwd, write, run } = stagedProject(t);
+  const flag = join(cwd, "ran");
+  write("test.mjs", "import fs from 'node:fs';fs.writeFileSync(" + JSON.stringify(flag) + ",'ran');");
+  write("wrong", "1");
+  const outside = join(cwd, "wrong");
+  for (const [option, ...args] of [
+    ["--reject FILE", "check", "--reject", outside],
+    ["--reject FILE", "check", "--reject", "../wrong"],
+    ["--reject FILE", "check", "--reject", "./../wrong"],
+    ["--reject FILE", "check", "--reject", "C:\\work\\wrong.txt"],
+    ["editable file in --reject-for", "check", "--reject-for", outside, "wrong"],
+    ["replacement file in --reject-for", "check", "--reject-for", "cost.txt", outside],
+    ["replacement file in --reject-for", "check", "--reject-for", "cost.txt", ".git/config"],
+    ["--editable", "try", "cost.txt", "score.mjs", "min", "--editable", outside],
+  ]) {
+    const result = run(...args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.includes(option), result.stderr);
+    assert.match(result.stderr, /repository root/);
+    assert.ok(!result.stderr.includes(cwd));
+    assert.ok(!result.stderr.includes("C:\\work"));
+    assert.equal(existsSync(flag), false);
+  }
+  const missing = run("check", "--reject", "missing.txt");
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  assert.match(missing.stderr, /missing.txt.*repository root/);
+  assert.ok(!missing.stderr.includes(cwd));
+  assert.equal(existsSync(flag), false);
+});
+
 test("mutation plans reject bad targets and malformed replacements before running any test", (t) => {
   const { cwd, write, run } = stagedProject(t);
   write("invalid-utf8", Buffer.from([255]));
