@@ -55,7 +55,9 @@ try {
       "bin/zod.mjs",
       "bin/supervise.mjs",
       "bin/measurements.mjs",
+      "bin/solvers.mjs",
       "bin/review.mjs",
+      "bin/change-review.mjs",
       "bin/workflow.mjs",
       "kit/aptllm-evaluate.mjs",
       "kit/run.mjs",
@@ -89,12 +91,36 @@ try {
     [pack.filename, pack.filename],
     "Packed README download and install must both use the current tarball",
   );
+  // A later version check can hide a failed installation if an older CLI is on PATH.
+  const install = guide.split("## Install\n")[1].split("```sh\n")[1].split("\n```")[0];
+  assert.deepEqual(
+    install.split(/\s*&&\s*/).map((step) => step.trim()),
+    [
+      `release=https://github.com/aptllm/aptllm-cli/releases/download/v${version}`,
+      `curl -fsSLO "$release/${pack.filename}"`,
+      'curl -fsSLO "$release/SHA256SUMS"',
+      "shasum -a 256 -c SHA256SUMS",
+      `npm install -g --ignore-scripts ./${pack.filename}`,
+      "aptllm --version",
+    ],
+    "The documented install must stop on a failed download, checksum or installation",
+  );
   const cli = (...args) =>
     run(file("node_modules/.bin/aptllm"), args, {
       GITHUB_OUTPUT: file("unexpected"),
       GITHUB_TOKEN: "sentinel",
     });
   assert.equal(cli("--version").trim(), pack.version);
+  assert.match(cli("solvers","--help"), /--strategy DIR/);
+  const reviewHelp = cli("review","--help");
+  assert.match(reviewHelp, /--expect-plan/);
+  assert.match(reviewHelp, /--expect-confirmation/);
+  for (const command of ["setup","try"]) {
+    const help = cli(command,"--help");
+    for (const flag of ["--holdout","--confirm-flag","--confirm-guard"])
+      assert(help.includes(flag));
+  }
+  assert.match(reviewHelp, /--reproduce PLAN\.DEVELOPMENT\.RESULT/);
   // An unrelated project without Git metadata, supported source extensions,
   // a package manager, or GitHub integration.
   {
@@ -396,6 +422,13 @@ try {
   cli(...minimal);
   writeFileSync(file("AGENTS.md"), "Existing instructions");
   const localHelp = cli("guide");
+  const { previews } = JSON.parse(cli("--challenge","quality","guide","--json"));
+  assert.deepEqual(Object.keys(previews),["compare"]);
+  assert.equal(previews.compare.budget.maxMeasurements,6);
+  assert.deepEqual(previews.compare.argv,[
+    "aptllm","--challenge","quality","--expect-benchmark",trial.benchmark,
+    "compare","--base","HEAD","--repeat","3","--progress","--dry-run",
+  ]);
   assert.match(localHelp, /challenges\/quality\/aptllm.json/);
   assert.match(localHelp, /Edit only `solution\.txt`/);
   assert.match(localHelp, /aptllm --challenge quality baseline/);

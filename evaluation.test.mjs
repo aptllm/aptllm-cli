@@ -11,6 +11,8 @@ import {
   rmSync,
   existsSync,
   readFileSync,
+  renameSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -492,6 +494,52 @@ test("mutation checks inherit the target executable flag", {skip: process.platfo
   assert.equal(ok("check","--reject-for","script","wrong").rejected,1);
   chmodSync(join(cwd,"wrong"),0o700);
   assert.equal(ok("check","--reject","wrong").rejected,1);
+});
+
+test("negative controls accept a leading ./ and keep duplicate checks", (t) => {
+  const { cwd, write, ok, run } = stagedProject(t);
+  mkdirSync(join(cwd, "tests"));
+  write("tests/wrong value.txt", "1");
+  const control = "./tests/wrong value.txt";
+  assert.equal(ok("check", "--reject", control).rejected, 1);
+  assert.equal(ok("check", "--reject-for", "./cost.txt", control).rejected, 1);
+  const duplicate = run("check", "--reject", control, "--reject-for", "cost.txt", control.slice(2));
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /Duplicate mutation/);
+  assert.equal(readFileSync(join(cwd, "cost.txt"), "utf8"), "7");
+});
+
+test("path errors identify the option before tests run and omit absolute paths", (t) => {
+  const { cwd, write, run } = stagedProject(t);
+  const flag = join(cwd, "ran");
+  write("test.mjs", "import fs from 'node:fs';fs.writeFileSync(" + JSON.stringify(flag) + ",'ran');");
+  write("wrong", "1");
+  const outside = join(cwd, "wrong");
+  for (const [option, ...args] of [
+    ["--reject FILE", "check", "--reject", outside],
+    ["--reject FILE", "check", "--reject", "../wrong"],
+    ["--reject FILE", "check", "--reject", "./../wrong"],
+    ["--reject FILE", "check", "--reject", "C:\\work\\wrong.txt"],
+    ["editable file in --reject-for", "check", "--reject-for", outside, "wrong"],
+    ["replacement file in --reject-for", "check", "--reject-for", "cost.txt", outside],
+    ["replacement file in --reject-for", "check", "--reject-for", "cost.txt", ".git/config"],
+    ["--editable", "try", "cost.txt", "score.mjs", "min", "--editable", outside],
+  ]) {
+    const result = run(...args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.includes(option), result.stderr);
+    assert.match(result.stderr, /repository root/);
+    assert.ok(!result.stderr.includes(cwd));
+    assert.ok(!result.stderr.includes("C:\\work"));
+    assert.equal(existsSync(flag), false);
+  }
+  const missing = run("check", "--reject", "missing.txt");
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  assert.match(missing.stderr, /missing.txt.*repository root/);
+  assert.ok(!missing.stderr.includes(cwd));
+  assert.equal(existsSync(flag), false);
 });
 
 test("mutation plans reject bad targets and malformed replacements before running any test", (t) => {
@@ -1458,6 +1506,72 @@ test("invitations protect all benchmarks, including local-only and shared inputs
   assert.equal(invite().status, 0);
 });
 
+test("invitations preserve confirmation files across the whole repository", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  const held = path => ({...spec, confirmation: {flag: "--confirm", inputs: [path]}});
+  mkdirSync(join(cwd, "challenges/second"), {recursive:true});
+  write("README.md", "Held out\r\n");
+  write("aptllm.hosted.json", '["second"]');
+  const second = "challenges/second/aptllm.json";
+  const invite = (...args) => run("--challenge", "second", "setup", "--invite-only", ...args);
+  for (const [owner, path] of [
+    ["second", "README.md"], ["default", "readme.MD"],
+    ["second", ".github/aptllm/second.md"], ["default", ".github/aptllm/second.svg"],
+  ]) {
+    write("aptllm.json", JSON.stringify(owner === "default" ? held(path) : spec));
+    write(second, JSON.stringify(owner === "second" ? held(path) : spec));
+    for (const flags of [["--dry-run"], []]) {
+      const result = invite(...flags);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, new RegExp("is benchmark data for " + owner));
+      assert.match(result.stderr, /No files changed.*aptllm --challenge second guide/);
+      assert.equal(existsSync(join(cwd, ".github")), false);
+      assert.equal(readFileSync(join(cwd, "README.md"), "utf8"), "Held out\r\n");
+    }
+    assert.equal(run("--challenge", "second", "guide").status, 0);
+  }
+  // No need to fetch a different challenge's private test set for an invitation.
+  write("aptllm.json", JSON.stringify(held("unavailable.txt")));
+  const result = invite();
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("setup checks confirmation inputs before creating manifests or changing CI", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  const protect = inputs => write("aptllm.json", JSON.stringify({
+    ...spec, confirmation: {flag: "--confirmation", inputs},
+  }));
+  const path = ".github/workflows/aptllm-report.yml";
+  const manifest = "challenges/new/aptllm.json";
+  protect([manifest, path]);
+  const add = run("--challenge", "new", "setup", "cost.txt", "score.mjs", "min", "--manifest-only");
+  assert.equal(add.status, 1);
+  assert.match(add.stderr, /aptllm.json is benchmark data for default/);
+  assert.equal(existsSync(join(cwd, manifest)), false);
+  assert.match(run("setup", "--all", "--dry-run").stderr, /aptllm-report.yml is benchmark data/);
+  assert.equal(run("setup", "--all").status, 1);
+  assert.equal(existsSync(join(cwd, path)), false);
+  mkdirSync(join(cwd, ".github/workflows"), {recursive:true});
+  const old = workflowContent(["default"], [spec], true, false)
+    .replaceAll(validationPin, "cc618ebb5e8263656eace9076e7e0b882a9be758");
+  write(path, old);
+  assert.match(run("setup", "--all", "--update-pins").stderr, /aptllm-report.yml is benchmark data/);
+  assert.equal(readFileSync(join(cwd, path), "utf8"), old);
+});
+
+test("an unreadable confirmation path list stops setup before any changes", t => {
+  const {cwd, run, write, spec} = stagedProject(t);
+  for (const inputs of ["README.md", ["private/../secret.txt"], [null]]) {
+    write("aptllm.json", JSON.stringify({...spec, confirmation:{flag:"--confirm", inputs}}));
+    const result = run("setup", "--invite-only");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /confirmation inputs.*default.*No files changed/);
+    assert.doesNotMatch(result.stderr, /secret.txt/);
+    assert.equal(existsSync(join(cwd, ".github")), false);
+    assert.equal(existsSync(join(cwd, "README.md")), false);
+  }
+});
+
 test("setup protects new manifests and workflow changes before writing any output", t => {
   const {cwd, run, write, spec} = stagedProject(t);
   const path = ".github/workflows/aptllm-report.yml";
@@ -1703,14 +1817,20 @@ test("a challenge brief describes a bounded tuning task without copying commands
   assert.equal(advice.validation,"declared");
   assert.equal(advice.confirmation.flag,"--confirm");
   assert.deepEqual(advice.confirmation.guards,["time"]);
-  assert.equal(advice.runners.bun,"paired");
-  assert.equal(advice.runners.rust,"paired");
+  assert.deepEqual(advice.runners, {bun:"use-cli",rust:"use-cli"});
+  assert.match(advice.prerequisites,/mandatory validation/i);
   const message=run("--challenge","workers","guide");
   assert.match(message.stdout,/numeric policy/i);
   assert.match(message.stdout,/confirmation/i);
   assert.doesNotMatch(message.stdout,/Reproduce the problem with a failing test|Start with a failing test/);
   assert.doesNotMatch(message.stdout + JSON.stringify(advice),/private-tool|private-argument|private-gate/);
   assert.equal(existsSync(join(cwd,".aptllm")),false);
+  assert.match(message.stdout,/mandatory validation/i);
+  assert.doesNotMatch(message.stdout,/paired search/);
+  delete c.validate;
+  write(manifest,JSON.stringify(c));
+  assert.deepEqual(plan().runners,{bun:"paired",rust:"paired"});
+  assert.match(run("--challenge","workers","guide").stdout,/paired search/);
   c.seeds=[1,2];
   c.criteria=[{name:"count",direction:"min",weight:1}];
   write(manifest,JSON.stringify(c));
@@ -1725,6 +1845,22 @@ test("a challenge brief describes a bounded tuning task without copying commands
   write(manifest,JSON.stringify(c));
   assert.notEqual(plan().runners.bun,"paired");
   assert.equal(plan().runners.rust,"use-cli");
+});
+
+test("project proposers cannot hide mandatory validation behind development-only guidance", (t) => {
+  const {spec,save,run,ok} = stagedProject(t);
+  spec.propose = ["proposal-should-never-start"];
+  save();
+  const brief = ok("guide", "--json");
+  assert.equal(brief.validation, "declared");
+  assert.deepEqual(brief.runners, {bun:"use-cli",rust:"use-cli"});
+  const guide = run("guide").stdout;
+  assert.match(guide, /mandatory validation/i);
+  assert.match(guide, /check --validate/);
+  assert.doesNotMatch(guide, /development only|proposal-should-never-start/);
+  delete spec.validate;
+  save();
+  assert.deepEqual(ok("guide","--json").runners, {bun:"development",rust:"use-cli"});
 });
 
 test("an accepted score is an optional local check under the exact measured rules", t=>{
@@ -2010,8 +2146,9 @@ test("repeatability preserves ties, validation failures and strict regression gu
   assert.equal(failure.status, 1);
   const data = JSON.parse(failure.stdout);
   assert.equal(data.identical, true);
-  assert.equal(data.counts.held, 1);
-  assert.equal(data.counts.regressed, 1);
+  assert.equal(data.counts.held, 0);
+  assert.equal(data.counts.regressed, 2);
+  assert.deepEqual(data.pairs.map(pair => pair.verdict), ["regressed", "regressed"]);
   assert.equal(data.counts.improved, 0);
   assert.deepEqual(data.regressedCriteria, [{pair: 1, names: ["loss"]}, {pair: 2, names: ["bytes"]}]);
 });
@@ -2379,6 +2516,7 @@ test("the authoring schema documents local confirmation inputs and guard rules",
   assert.deepEqual(step.required, ["flag"]);
   const { flag, inputs, guards } = step.properties;
   assert.deepEqual(flag.enum, ["--confirm", "--confirmation"]);
+  assert.match(flag.description, /once.*evaluate/i);
   assert.equal(inputs.maxItems, 16);
   assert.equal(inputs.uniqueItems, true);
   assert.equal(inputs.items.pattern, schema.properties.solution.pattern);
@@ -2420,4 +2558,1060 @@ test("a contribution guide previews the same three pairs that the user reviews a
   assert.equal(actual.counts.improved, 3);
   write("cost.txt", "5");
   refusedPlan(run(...exact));
+});
+
+function gridProject(t) {
+  const p = stagedProject(t);
+  const {cwd,spec,write,commit} = p;
+  mkdirSync(join(cwd,"challenges/duration"), {recursive:true});
+  const save = () => write("challenges/duration/aptllm.json", JSON.stringify(spec));
+  const add = (dir, source, policy) => {
+    mkdirSync(join(cwd,dir,"challenges/tuning"), {recursive:true});
+    write(join(dir,"strategy.js"),source);
+    write(join(dir,"challenges/tuning/policy.json"),policy);
+  };
+  delete spec.validate;
+  Object.assign(spec,{bounds:[[1,10,1]], confirmation:{flag:"--confirm"},
+    propose:["no-private-program","private-proposal"],proposalInputs:["propose.mjs"]});
+  write("cost.txt","[7]");
+  write("propose.mjs","throw Error('Never run this');");
+  save();
+  commit();
+  const args=["--challenge","duration","solvers"];
+  return {...p,save,add,args};
+}
+
+test("solver discovery matches the committed adapter digest without exposing code, points or policy", t => {
+  const {cwd,add,write,commit,run,ok,args} = gridProject(t);
+  const pin=ok("--challenge","duration","check").benchmark;
+  assert.match(run("--challenge","duration","guide","--expect-benchmark",pin).stdout,
+    new RegExp("aptllm --challenge duration --expect-benchmark "+pin+" solvers"));
+  const empty=ok(...args);
+  assert.deepEqual(empty.solvers,[]);
+  assert.match(empty.next,/--strategy DIR/);
+  const source="  throw Error('private-solver-body');\n";
+  const policy='[1, "sensitive-policy"]\n';
+  const digest=createHash("sha256").update(JSON.stringify([source.trim(), JSON.parse(policy)])).digest("hex");
+  add("solvers/sweep",source,policy);
+  assert.deepEqual(ok(...args).solvers,[],"Untracked methods must stay out of discovery");
+  commit();
+  const result=ok(...args,"--expect-benchmark",pin);
+  assert.equal(result.benchmark,pin);
+  assert.equal(result.challenge,"duration");
+  assert.equal(result.reference,"project-proposer");
+  assert.equal(result.dimensions,1);
+  assert.equal(result.confirmation,"declared");
+  assert.equal(result.solvers.length,1);
+  const [solver]=result.solvers;
+  assert.equal(solver.digest,digest);
+  assert.equal(solver.directory,"solvers/sweep");
+  assert.equal(solver.revision,execFileSync("git",["rev-parse","HEAD"],{cwd,encoding:"utf8"}).trim());
+  assert.equal(result.revision,solver.revision);
+  assert.equal(solver.layout,"subdirectory");
+  assert.match(result.next,/review/i);
+  assert.doesNotMatch(JSON.stringify(result),/private-|sensitive-|no-private|cwd|cost\.txt|propose\.mjs|\[7\]/);
+  assert.equal(existsSync(join(cwd,".aptllm")),false);
+  write("solvers/sweep/strategy.js",source+"// working edit");
+  const drift=run(...args);
+  assert.notEqual(drift.status,0);
+  assert.match(drift.stderr,/solver files|working tree/i);
+  assert.equal(drift.stdout,"");
+  assert.equal(execFileSync("git",["diff","--name-only"],{cwd,encoding:"utf8"}).trim(),"solvers/sweep/strategy.js");
+});
+
+test("solver discovery supports independent checkouts, catches method drift and never loads a strategy", t => {
+  const {args,run,ok,spec,save,commit}=gridProject(t);
+  delete spec.propose;
+  delete spec.proposalInputs;
+  delete spec.confirmation;
+  save();
+  commit();
+  const other=stagedProject(t);
+  mkdirSync(join(other.cwd,"challenges/tuning"),{recursive:true});
+  other.write("strategy.js","throw Error('not-for-execution')");
+  const policy="challenges/tuning/policy.json";
+  other.write(policy,'{"setting":"sensitive-policy"}');
+  other.commit();
+  const request=[...args,"--strategy",other.cwd];
+  const result=ok(...request);
+  assert.equal(result.reference,"choose-another-solver");
+  assert.equal(result.confirmation,"undeclared");
+  assert.equal(result.solvers[0].layout,"checkout-root");
+  assert.notEqual(result.solvers[0].revision,result.revision);
+  const pin=result.solvers[0].digest;
+  assert.match(pin,/^[a-f0-9]{64}$/);
+  assert.deepEqual(ok(...request,"--expect-solver",pin),result);
+  assert.doesNotMatch(JSON.stringify(result),/not-for-execution|sensitive-policy|aptllm validation/);
+  other.write(policy,"[2]");
+  other.commit();
+  const stale=run(...request,"--expect-solver",pin);
+  assert.equal(stale.status,1);
+  assert.equal(stale.stdout,"");
+  assert.match(stale.stderr,/solver changed/i);
+  assert.notEqual(ok(...request).solvers[0].digest,pin);
+  for (const args of [["--expect-solver",pin],["--strategy",""],["--strategy",other.cwd,"--strategy",other.cwd],
+    ["--strategy",other.cwd,"--expect-solver","1234"],["--run"],["--publish"],["other"]])
+    assert.equal(run("--challenge","duration","solvers",...args).status,1);
+  assert.match(run("solvers","--help").stdout,/without running/i);
+});
+
+test("solver discovery stops before inspecting unrelated checkouts or stale challenge inputs", t => {
+  const {args,ok,run,spec,commit,write,save,cwd}=gridProject(t);
+  const pin=ok("--challenge","duration","check").benchmark;
+  const stale=run(...args,"--strategy","missing-private-path","--expect-benchmark",pin.replace(/^./,s=>s==="f"?"e":"f"));
+  assert.equal(stale.status,1);
+  assert.match(stale.stderr,/benchmark changed/i);
+  assert.doesNotMatch(stale.stderr,/missing-private-path/);
+  spec.validate=["private-validation"];
+  save();
+  const blocked=run(...args,"--strategy","missing-private-path");
+  assert.equal(blocked.status,1);
+  assert.match(blocked.stderr,/mandatory validation/i);
+  assert.doesNotMatch(blocked.stderr,/missing-private-path|private-validation/);
+  delete spec.validate;
+  spec.status="guard";
+  save();
+  assert.match(run(...args).stderr,/use the CLI|guard/i);
+  delete spec.status;
+  spec.bounds=[[1,6,1]];
+  save();
+  assert.match(run(...args).stderr,/grid/i);
+  spec.bounds=[[1,10,1]];
+  spec.confirmation.inputs=["holdout.txt"];
+  write("holdout.txt","reserved");
+  save();
+  commit();
+  for (const [path,edit] of [["cost.txt","[6]"],["score.mjs","changed"],["propose.mjs","changed"],
+    ["challenges/duration/aptllm.json", JSON.stringify({...spec, timeoutMs:5100})]]) {
+    write(path,edit);
+    const result=run(...args);
+    assert.equal(result.status,1);
+    assert.match(result.stderr,/commit|checkout/i);
+    assert.equal(result.stdout,"");
+    commit();
+  }
+  // Discovery can check a committed path without opening held-out examples.
+  renameSync(join(cwd,"holdout.txt"),join(cwd,"reserved.txt"));
+  assert.equal(ok(...args).confirmation,"declared");
+  commit();
+  assert.match(run(...args).stderr,/commit|checkout/i);
+});
+
+test("solver discovery refuses malformed or ambiguous packages without printing their contents",t=>{
+  const {add,write,commit,args,run,cwd}=gridProject(t);
+  const failure=(pattern=/solver files/i)=>{
+    const res=run(...args);
+    assert.equal(res.status,1);
+    assert.match(res.stderr,pattern);
+    assert.doesNotMatch(res.stderr,/sensitive|aptllm validation/);
+    assert.equal(res.stdout,"");
+  };
+  add("solvers/grid","// sensitive","{sensitive}");
+  commit();
+  failure();
+  write("solvers/grid/challenges/tuning/policy.json","[2]");
+  write("solvers/grid/strategy.js"," ");
+  commit();
+  failure();
+  write("solvers/grid/strategy.js","x".repeat(262145));
+  commit();
+  failure();
+  write("solvers/grid/strategy.js","x");
+  add("solvers/copy","x\n","[ 2 ]");
+  commit();
+  failure(/duplicate solver/i);
+  assert.equal(existsSync(join(cwd,".aptllm")),false);
+});
+
+test("solver discovery ignores docs and requires matching runner support for the search path",t=>{
+  const {args,ok,run,spec,save,add,commit,write,cwd}=gridProject(t);
+  mkdirSync(join(cwd,"solvers/docs"),{recursive:true});
+  write("solvers/docs/README.md","Not an algorithm");
+  add("solvers/main","// implementation","[1]");
+  commit();
+  const listing=ok(...args);
+  assert.equal(listing.inspection,"static");
+  assert.equal(listing.solvers.length,1);
+  const selected=ok(...args,"--strategy","solvers/main");
+  assert.equal(selected.solvers[0].digest,listing.solvers[0].digest);
+  assert.equal(selected.solvers[0].layout,"subdirectory");
+  const guide=()=>ok("--challenge","duration","guide","--json");
+  assert.deepEqual(guide().solverDiscovery,{directory:"solvers",dimensions:1});
+  spec.confirmation.flag="unrecognized";
+  save();
+  assert.equal(guide().solverDiscovery,undefined);
+  assert.equal(guide().runners.bun,"use-cli");
+  assert.doesNotMatch(run("--challenge","duration","guide").stdout,/duration solvers/);
+  assert.equal(run(...args).status,1);
+});
+
+test("solver discovery refuses a redirected policy even when the contents match", {skip:process.platform==="win32"},t=>{
+  const {args,add,commit,run,cwd,write}=gridProject(t);
+  add("solvers/main","// source","[1]");
+  commit();
+  const target=join(cwd,"solvers/main/challenges/tuning/policy.json");
+  renameSync(target,target+".saved");
+  symlinkSync(target+".saved",target);
+  assert.match(run(...args).stderr,/solver files/i);
+  write("other.json","[1]");
+  commit();
+  assert.match(run(...args).stderr,/solver files/i);
+});
+
+test("solver files cannot double as holdouts, editable files or scoring inputs",t=>{
+  const {args,run,spec,save,commit,add}=gridProject(t);
+  const dir="solvers/main";
+  add(dir,"// private", "[1]");
+  spec.confirmation.inputs=[dir+"/challenges/tuning/policy.json"];
+  save();
+  commit();
+  const refuse=()=>{
+    for (const request of [args,[...args,"--strategy",dir]]) {
+      const result=run(...request);
+      assert.equal(result.status,1);
+      assert.match(result.stderr,/separate.*solver|solver.*separate/i);
+      assert.equal(result.stdout,"");
+    }
+  };
+  refuse();
+  delete spec.confirmation.inputs;
+  spec.inputs.push(dir+"/strategy.js");
+  save();
+  commit();
+  refuse();
+  spec.inputs.pop();
+  spec.solution=dir+"/challenges/tuning/policy.json";
+  save();
+  commit();
+  refuse();
+});
+
+test("solver discovery distinguishes unavailable Git history from changed inputs without logging paths", t => {
+  const {cwd, args, run} = gridProject(t);
+  const dir = join(cwd, "private solver");
+  mkdirSync(dir);
+  execFileSync("git", ["init", "-q"], {cwd:dir, stdio:"pipe"});
+  const check = run(...args, "--strategy", dir);
+  assert.equal(check.status, 1);
+  assert.equal(check.stdout, "");
+  assert.match(check.stderr, /Git.*commit/);
+  assert.doesNotMatch(check.stderr, /private solver|fatal:|HEAD\^/i);
+});
+
+test("guard failures override aggregate improvements and ties before counting development and confirmation", t => {
+  const {run, spec, write, save, commit} = stagedProject(t);
+  spec.status = "guard";
+  spec.criteria = [
+    {name:"work", direction:"min", weight:1},
+    {name:"bytes", direction:"min", weight:0},
+  ];
+  spec.confirmation = {flag:"--confirm"};
+  write("score.mjs", `import fs from "node:fs";
+    const n = Number(fs.readFileSync("cost.txt"));
+    console.log(JSON.stringify({metrics:{work:n === 7 || n === 6 ? 3 : 2, bytes:n === 7 ? 7 : 8}}));`);
+  save();
+  commit();
+  for (const change of ["5", "6"]) {
+    write("cost.txt", change);
+    for (const confirmed of [false, true]) {
+      const args = ["compare", "--base", "HEAD", ...(confirmed ? ["--confirm"] : [])];
+      const result = run(...args);
+      assert.equal(result.status, 1, result.stderr);
+      const r = JSON.parse(result.stdout);
+      assert.equal(r.pairs[0].verdict, "regressed");
+      assert.equal(r.pairs[0].delta, change === "5" ? -1 : 0);
+      assert.deepEqual(r.counts, {improved:0, held:0, tied:0, regressed:1, invalid:0});
+      assert.deepEqual(r.regressedCriteria, [{pair:1, names:["bytes"]}]);
+      assert.equal(r.confirmation?.state, confirmed ? "regression" : undefined);
+      const md = run(...args, "--markdown");
+      assert.equal(md.status, 1);
+      assert.match(md.stdout, /0 held · 0 tied · 1 regressed · 0 invalid/);
+      assert.match(md.stdout, /\| 1 \| 3 \| [23] \| (?:-1|0) \| regressed \|/);
+    }
+  }
+});
+
+test("repeatability keeps every failed confirmation guard in the Markdown totals", t => {
+  const {cwd, spec, write, save, commit, run} = stagedProject(t);
+  spec.confirmation = {flag:"--confirmation", guards:[{metric:"memory",direction:"min"}]};
+  // One guard failure, one varying score and one tie. The second pair runs working first.
+  const marker = JSON.stringify(join(cwd, "calls"));
+  write("score.mjs", [
+    'import fs from "node:fs";',
+    "const file = " + marker + ";",
+    'fs.appendFileSync(file, "x");',
+    "const i = (fs.statSync(file).size - 1) % 6;",
+    "console.log(JSON.stringify({score:i === 2 ? 2 : 3, metrics:{memory:i === 1 ? 2 : 1}}));",
+  ].join("\n"));
+  save();
+  commit();
+  const args = ["compare","--base","HEAD","--confirm","--repeat","3"];
+  const result = run(...args);
+  assert.equal(result.status, 1, result.stderr);
+  const r = JSON.parse(result.stdout);
+  assert.equal(r.identical, true);
+  assert.equal(r.confirmation.state, "regression");
+  assert.deepEqual(r.pairs.map(pair => pair.verdict), ["regressed", "varied", "tied"]);
+  assert.deepEqual(r.counts, {improved:0, varied:1, tied:1, regressed:1, invalid:0});
+  const md = run(...args,"--markdown");
+  assert.equal(md.status, 1);
+  assert.match(md.stdout, /1 varied · 1 tied · 1 regressed · 0 invalid/);
+  assert.match(md.stdout, /Failed confirmation guards in pair 1.*memory/);
+});
+
+test("reserved confirmation flags stop static and executable commands before validation or scoring", t => {
+  const {cwd, spec, write, save, run, ok} = stagedProject(t);
+  const command = spec.evaluate;
+  const marker = join(cwd, "started");
+  write("test.mjs", 'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+', "x")');
+  const flags = ["--confirm","--confirmation"];
+  for (const [index, flag] of flags.entries()) {
+    for (const arg of [...flags,"--confirm=1","--confirmation=false"]) {
+      const argv = [...command, arg, "private-parameter"];
+      spec.evaluate = index ? {command:argv} : argv;
+      spec.confirmation = {flag};
+      save();
+      const result = run("check");
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /confirmation.*evaluate/i);
+      assert.doesNotMatch(result.stderr, /private-parameter/);
+    }
+    for (const args of [["check","--all"], ["guide","--json"], ["baseline"],
+                        ["compare","--base","HEAD"], ["compare","--base","HEAD","--confirm"]]) {
+      const invalid = run(...args);
+      assert.equal(invalid.status, 1);
+      assert.match(invalid.stderr, /confirmation.*evaluate/i);
+      assert.equal(invalid.stdout, "");
+      assert(!existsSync(marker));
+    }
+  }
+  spec.evaluate = [...command, "--confirm-size"];
+  save();
+  ok("check");
+  delete spec.confirmation;
+  spec.evaluate = [...command, "--confirm"];
+  save();
+  ok("check");
+});
+
+test("mixed guard repeats count a passing floor, tie, secondary loss and invalid score once each", t => {
+  const {cwd, spec, write, save, commit, run} = stagedProject(t);
+  spec.direction = "max";
+  spec.status = "guard";
+  spec.criteria = [
+    {name:"work", direction:"max", weight:1, min:1},
+    {name:"accuracy", direction:"max", weight:0},
+  ];
+  spec.confirmation = {flag:"--confirm"};
+  const marker = JSON.stringify(join(cwd, "calls"));
+  write("score.mjs", [
+    'import fs from "node:fs";',
+    "const file = " + marker + ";",
+    'fs.appendFileSync(file, "x");',
+    "const index = (fs.statSync(file).size - 1) % 8;",
+    "const [work,accuracy] = [[2,7],[3,7],[2,7],[2,7],[2,7],[3,6],[0,6],[2,7]][index];",
+    "console.log(JSON.stringify({metrics:{work,accuracy}}));",
+  ].join("\n"));
+  save();
+  commit();
+  write("cost.txt", "6");
+  const args = ["compare","--base","HEAD","--confirm","--repeat","4"];
+  const result = run(...args);
+  assert.equal(result.status, 1, result.stderr);
+  const r = JSON.parse(result.stdout);
+  assert.equal(r.confirmation.state, "invalid");
+  assert.equal(r.summary.excluded, 1);
+  assert.deepEqual(r.pairs.map(pair => pair.verdict), ["held", "tied", "regressed", "invalid"]);
+  assert.deepEqual(r.counts, {improved:0, held:1, tied:1, regressed:1, invalid:1});
+  const md = run(...args,"--markdown");
+  assert.equal(md.status, 1);
+  assert.match(md.stdout, /1 held · 1 tied · 1 regressed · 1 invalid/);
+});
+
+test("misspelled confirmation rules stop checks, measurements and setup without exposing private details", t => {
+  const {cwd, spec, write, save, commit, run} = stagedProject(t);
+  const marker = join(cwd, "ran");
+  write("test.mjs", 'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+',"ran")');
+  const guard = {metric:"memory", direction:"min"};
+  spec.confirmation = {flag:"--confirm", guard:[guard]};
+  save();
+  commit();
+  for (const request of [
+    ["check"], ["check","--all"], ["check","--validate"], ["baseline"],
+    ["compare","--base","HEAD"], ["compare","--base","HEAD","--confirm"],
+    ["setup","--invite-only"], ["setup","--all","--dry-run"], ["guide"],
+  ]) {
+    const result = run(...request);
+    assert.equal(result.status,1,request.join(" "));
+    assert.match(result.stderr,/confirmation.*guards/);
+    assert.equal(result.stdout,"");
+    assert.equal(existsSync(marker),false);
+    assert.equal(existsSync(join(cwd,".github")),false);
+  }
+  const diagnosis=run("guide","--json");
+  assert.equal(diagnosis.status,0,diagnosis.stderr);
+  const brief=JSON.parse(diagnosis.stdout);
+  assert.match(brief.confirmationError,/confirmation.*guards/);
+  assert.equal(brief.confirmation,null);
+  assert.equal(brief.solverDiscovery,undefined);
+  for (const fields of [
+    {input:["private.txt"]}, {guards:null}, {guards:[guard,guard]},
+    {guards:[{...guard, tolerance:null}]}, {guards:[{...guard, private_typo:1}]},
+    {inputs:["unknown","UNKNOWN"]}, {inputs:["aptllm.json"]},
+    {inputs:["test.mjs/child"]}, {inputs:["COST.TXT"]},
+  ]) {
+    spec.confirmation={flag:"--confirmation",...fields};
+    save();
+    const check=run("check");
+    assert.equal(check.status,1);
+    assert.match(check.stderr,/confirmation/);
+    assert.doesNotMatch(check.stderr,/private/);
+  }
+  spec.confirmation={flag:"--confirm",inputs:["not-on-this-machine.txt"],guards:[guard]};
+  save();
+  const check=run("check");
+  assert.equal(check.status,0,check.stderr);
+  assert.equal(existsSync(marker),false);
+});
+
+test("unknown challenge fields cannot silently remove a required gate", (t) => {
+  const { cwd, env, spec, write, save, run, ok } = stagedProject(t);
+  const validate = spec.validate;
+  delete spec.validate;
+  write("test.mjs", "process.exit(1)");
+  write("score.mjs", 'console.log(JSON.stringify({score:1}))');
+  env.GITHUB_OUTPUT = join(cwd, "result");
+  for (const key of ["validation", "valdiate", "guard", "confirmaton", "Criteria"]) {
+    spec[key] = validate;
+    save();
+    for (const args of [["baseline"], ["action"], ["check"], ["compare","--base","HEAD","--dry-run"]]) {
+      const result = run(...args);
+      assert.equal(result.status, 1, key + " " + args[0] + " " + result.stdout);
+      assert.match(result.stderr, /unknown.*field.*validate/i);
+      assert.equal(result.stdout, "");
+      assert.ok(!existsSync(env.GITHUB_OUTPUT));
+    }
+    delete spec[key];
+  }
+  spec.validate = validate;
+  spec["x-team"] = {tag:"local"};
+  spec.metadata = {owner:"local"};
+  spec.$schema = "./aptllm.schema.json";
+  save();
+  assert.match(run("baseline").stderr, /Validation failed/);
+  write("test.mjs","process.exit(0)");
+  assert.equal(ok("baseline").validation, "passed");
+  const schema = ok("schema");
+  assert.equal(schema.additionalProperties, false);
+  assert.ok(schema.properties.bounds);
+  assert.ok(schema.patternProperties["^x-"]);
+});
+
+test("review previews one bounded decision and emits a local receipt only after both gates", t => {
+  const {ok,write,run,cwd} = confirmationProject(t);
+  write("cost.txt","6");
+  const preview = ok("review","--base","HEAD","--dry-run","--require-validation");
+  assert.equal(preview.dryRun,true);
+  assert.deepEqual(preview.budget,{developmentPairs:3,confirmationPairs:1,maxMeasurements:8,maxValidations:8});
+  const args = preview.plan.argv.slice(1);
+  assert.ok(args.includes("--expect-benchmark") && args.includes("--expect-plan"));
+  assert.ok(args.includes("--require-validation"));
+  assert.equal(args[args.indexOf("--base")+1],preview.base);
+  assert.equal(preview.plan.command,preview.plan.argv.join(" "));
+  const got = ok(...args);
+  assert.equal(got.outcome,"improved");
+  assert.equal(got.validation,"passed");
+  assert.equal(got.planFingerprint,preview.plan.fingerprint);
+  assert.equal(got.development.pairs.length,3);
+  assert.equal(got.development.pairs[0].gain,1);
+  assert.equal(got.confirmation.state,"passed");
+  assert.equal(got.confirmation.pairs[0].base,17);
+  assert.equal(got.confirmation.pairs[0].working,16);
+  assert.equal(got.confirmation.pairs[0].guards.length,2);
+  assert.match(got.markdown,/Local review/);
+  assert.ok(got.markdown.includes(preview.plan.fingerprint));
+  for(const privateText of [cwd,"score.mjs","holdout.txt","12345","test.mjs"])
+    assert.equal(JSON.stringify(got).includes(privateText),false);
+  assert.match(run("guide").stdout,/review --base HEAD --dry-run/);
+});
+
+test("review withholds confirmation on ties, validation failures, losses and insufficient gains", t => {
+  const {spec,ok,write,save,commit,run} = confirmationProject(t);
+  spec.confirmation={flag:"--confirm"};
+  write("score.mjs", 'import fs from "node:fs";if(process.argv.includes("--confirm"))throw Error("must not confirm");const n=Number(fs.readFileSync("cost.txt"));console.log(JSON.stringify({score:n===8?7:n}))');
+  save();
+  commit();
+  for (const [value,reason] of [["8","tied"],["9","regressed"],["2","invalid"],["6","below-minimum"]]) {
+    write("cost.txt",value);
+    const {plan} = ok("review","--base","HEAD","--dry-run","--repeat","1","--min-gain","2");
+    const result = run(...plan.argv.slice(1));
+    assert.equal(result.status,1);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.confirmation.state,"skipped");
+    assert.equal(receipt.outcome,"blocked");
+    assert.equal(receipt.development.pairs[0].reason,reason);
+    assert.match(receipt.markdown,/Confirmation skipped/i);
+  }
+});
+
+test("review blocks a failed held-out guard even when the primary gain survives", t => {
+  const {ok,write,run} = confirmationProject(t);
+  write("cost.txt","5");
+  const {plan}=ok("review","--base","HEAD","--dry-run","--repeat","1");
+  const result=run(...plan.argv.slice(1));
+  assert.equal(result.status,1);
+  const receipt=JSON.parse(result.stdout);
+  assert.equal(receipt.outcome,"blocked");
+  assert.equal(receipt.confirmation.state,"blocked");
+  assert.equal(receipt.confirmation.pairs[0].reason,"guard");
+  assert.match(receipt.markdown,/quality/);
+  assert.match(receipt.markdown,/cost/);
+});
+
+test("review rejects a secondary tradeoff before spending confirmation and supports maximizing", t => {
+  const {ok,spec,write,save,commit,run} = confirmationProject(t);
+  spec.confirmation={flag:"--confirm"};
+  spec.direction="max";
+  spec.criteria=[{name:"hits",direction:"max",weight:1},{name:"bytes",direction:"min",weight:0}];
+  write("score.mjs",'import fs from "node:fs"; const hits=Number(fs.readFileSync("cost.txt"));console.log(JSON.stringify({metrics:{hits,bytes:hits===9?2:1}}))');
+  save();
+  commit();
+  write("cost.txt","9");
+  const blocked=run(...ok("review","--base","HEAD","--dry-run","--repeat","1").plan.argv.slice(1));
+  assert.equal(blocked.status,1);
+  const result=JSON.parse(blocked.stdout);
+  assert.equal(result.development.pairs[0].reason,"criterion");
+  assert.match(result.markdown,/bytes/);
+  assert.equal(result.confirmation.state,"skipped");
+  write("cost.txt","8");
+  assert.equal(ok(...ok("review","--base","HEAD","--dry-run","--repeat","1","--min-gain","1").plan.argv.slice(1)).outcome,"improved");
+});
+
+test("review refuses stale or weakened plans and unsupported challenges before execution", t => {
+  const {ok,run,write,spec,save,commit} = confirmationProject(t);
+  assert.match(run("review","--base","HEAD","--dry-run").stderr,/unchanged|identical/i);
+  write("cost.txt","6");
+  const {plan}=ok("review","--base","HEAD","--dry-run","--repeat","2","--require-validation");
+  const args=plan.argv.slice(1);
+  assert.match(run("review","--base","HEAD").stderr,/--dry-run/);
+  assert.match(run(...args,"--dry-run").stderr,/--dry-run/);
+  assert.match(run(...args,"--min-gain","1").stderr,/once/);
+  for (const changed of [args.filter(x=>x!=="--require-validation"),args.map(v=>v==="2"?"1":v),args.map((v,i)=>args[i-1]==="--min-gain"?"1":v)]) {
+    const refused=run(...changed);
+    assert.equal(refused.status,1);
+    assert.match(refused.stderr,/plan changed/i);
+    assert.equal(refused.stdout,"");
+  }
+  for (const invalid of [["--repeat","0"],["--repeat","2","--repeat","3"],["--min-gain","-1"],["--min-gain","1e999"],["--min-gain","1e-999"],["--expect-plan","short"],["--base-evaluator","x=y"]])
+    assert.equal(run("review","--base","HEAD","--dry-run",...invalid).status,1);
+  write("cost.txt","5");
+  assert.match(run(...args).stderr,/plan changed/i);
+  write("holdout.txt","11");
+  assert.match(run(...args).stderr,/fixed inputs/i);
+  delete spec.validate;
+  save();
+  commit();
+  write("cost.txt","6");
+  assert.match(run("review","--base","HEAD","--dry-run","--require-validation").stderr,/validate/i);
+  assert.equal(ok("review","--base","HEAD","--dry-run").budget.maxValidations,0);
+  spec.status="guard";
+  save();
+  commit();
+  write("cost.txt","5");
+  assert.match(run("review","--base","HEAD","--dry-run").stderr,/guard/i);
+  delete spec.confirmation;
+  save();
+  assert.match(run("review","--base","HEAD","--dry-run").stderr,/confirmation/i);
+});
+
+test("review stops if the chosen edit changes between development and confirmation", t => {
+  const {ok,run,write,commit,cwd} = confirmationProject(t);
+  write("score.mjs",'import fs from "node:fs";if(process.argv.includes("--confirmation"))throw Error("unexpected confirmation");fs.writeFileSync('+JSON.stringify(join(cwd,"cost.txt"))+',"4");console.log(JSON.stringify({score:Number(fs.readFileSync("cost.txt"))}))');
+  commit();
+  write("cost.txt","6");
+  const {plan}=ok("review","--base","HEAD","--dry-run","--repeat","1");
+  const refused=run(...plan.argv.slice(1));
+  assert.equal(refused.status,1);
+  assert.match(refused.stderr,/plan changed/i);
+  assert.equal(refused.stdout,"");
+});
+
+test("review reproduction carries one exact, preview-only instruction for the next reviewer", (t) => {
+  const { ok, run, write, cwd } = confirmationProject(t);
+  write("cost.txt", "6");
+  const first = ok(
+    "review",
+    "--base",
+    "HEAD",
+    "--repeat",
+    "1",
+    "--min-gain",
+    "1",
+    "--require-validation",
+    "--dry-run",
+  );
+  const receipt = ok(...first.plan.argv.slice(1));
+  assert.ok(
+    receipt.reproduce?.argv,
+    "emit a reproducible preview in the receipt",
+  );
+  assert.equal(receipt.reproduce.command, receipt.reproduce.argv.join(" "));
+  assert.ok(receipt.markdown.includes(receipt.reproduce.command));
+  assert.match(receipt.resultFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(receipt.reproduce.argv[0], "aptllm");
+  assert(receipt.reproduce.argv.includes("--dry-run"));
+  assert(!receipt.reproduce.argv.includes("--expect-plan"));
+  assert(
+    receipt.reproduce.argv.includes(
+      [receipt.planFingerprint, receipt.developmentFingerprint, receipt.resultFingerprint].join("."),
+    ),
+  );
+  assert(!receipt.markdown.includes(cwd));
+  const preview = ok(...receipt.reproduce.argv.slice(1));
+  assert.equal(preview.reproduction.state, "pending");
+  assert.equal(preview.reproduction.expectedResult, receipt.resultFingerprint);
+  assert.equal(preview.reproduction.originalPlan, receipt.planFingerprint);
+  assert.deepEqual(preview.budget, first.budget);
+  assert.deepEqual(preview.policy, first.policy);
+  assert.notEqual(preview.plan.fingerprint, first.plan.fingerprint);
+  const repeated = ok(...preview.plan.argv.slice(1));
+  assert.equal(repeated.reproduction.state, "matched");
+  assert.equal(repeated.resultFingerprint, receipt.resultFingerprint);
+  assert.equal(repeated.outcome, "improved");
+  assert.equal(repeated.planFingerprint, preview.plan.fingerprint);
+  assert.equal(repeated.reproduce.command, receipt.reproduce.command);
+  assert.match(repeated.markdown, /Matched the recorded measurements/);
+  const args = preview.plan.argv.slice(1);
+  const pair = args.indexOf("--reproduce");
+  for (const updated of [
+    args.toSpliced(pair, 2),
+    args.map((s, i) => (i === pair + 1 ? s.slice(0, 65) + "0".repeat(64) + s.slice(129) : s)),
+    args.map((s, i) => (i === pair + 1 ? s.slice(0, 130) + "0".repeat(64) : s)),
+    args.filter((s) => s !== "--require-validation"),
+  ]) {
+    const r = run(...updated);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /plan changed/i);
+    assert.equal(r.stdout, "");
+  }
+  write("cost.txt", "5");
+  const drift = run(...receipt.reproduce.argv.slice(1));
+  assert.equal(drift.status, 1);
+  assert.match(drift.stderr, /plan changed/i);
+  assert.equal(drift.stdout, "");
+});
+
+test("review reproduction distinguishes a changed guard value even with an identical decision and gain", (t) => {
+  const { ok, write, run, cwd, commit } = confirmationProject(t);
+  const probe = join(cwd, "side.txt");
+  write("side.txt", "6");
+  write(
+    "score.mjs",
+    'import fs from "node:fs";const cost=Number(fs.readFileSync("cost.txt"));const quality=Number(fs.readFileSync(' +
+      JSON.stringify(probe) +
+      "));console.log(JSON.stringify({score:cost,metrics:{cost,quality}}))",
+  );
+  commit();
+  write("cost.txt", "6");
+  const preview = ok("review", "--base", "HEAD", "--repeat", "1", "--dry-run");
+  const got = ok(...preview.plan.argv.slice(1));
+  assert.ok(got.reproduce);
+  write("side.txt", "7");
+  const other = ok(...got.reproduce.argv.slice(1));
+  const diff = run(...other.plan.argv.slice(1));
+  assert.equal(diff.status, 1);
+  const result = JSON.parse(diff.stdout);
+  assert.equal(result.confirmation.state, "passed");
+  assert.equal(result.reproduction.state, "different");
+  assert.notEqual(result.resultFingerprint, got.resultFingerprint);
+  assert.equal(result.outcome, "blocked");
+  assert.match(result.markdown, /differ/i);
+  assert.match(diff.stderr, /differ/i);
+  assert.equal(result.reproduce, undefined);
+});
+
+test("review reproduction of a negative result cannot promote it", (t) => {
+  const { ok, run, write } = confirmationProject(t);
+  write("cost.txt", "9");
+  const plan = ok(
+    "review",
+    "--base",
+    "HEAD",
+    "--repeat",
+    "1",
+    "--dry-run",
+  ).plan;
+  const receipt = JSON.parse(run(...plan.argv.slice(1)).stdout);
+  assert.ok(receipt.reproduce);
+  const repeat = ok(...receipt.reproduce.argv.slice(1));
+  const result = run(...repeat.plan.argv.slice(1));
+  assert.equal(result.status, 1);
+  const second = JSON.parse(result.stdout);
+  assert.equal(second.reproduction.state, "matched");
+  assert.equal(second.outcome, "blocked");
+  assert.equal(second.confirmation.state, "skipped");
+  for (const invalid of [
+    "",
+    "x",
+    "0".repeat(64),
+    "0".repeat(64) + ".x",
+    "a".repeat(64) + "." + "B".repeat(64),
+  ]) {
+    const declined = run(
+      "review",
+      "--base",
+      "HEAD",
+      "--dry-run",
+      "--reproduce=" + invalid,
+    );
+    assert.equal(declined.status, 1);
+    assert.match(declined.stderr, /--reproduce/);
+    assert.equal(declined.stdout, "");
+  }
+});
+
+
+test("review reproduction skips confirmation when even a zero-weight measurement changes on development", (t) => {
+  const { ok, run, write, spec, save, commit, cwd } = confirmationProject(t);
+  spec.confirmation = { flag: "--confirm" };
+  spec.criteria = [
+    { name: "cost", direction: "min", weight: 1 },
+    { name: "size", direction: "min", weight: 0 },
+  ];
+  write("size.txt", "10");
+  write("score.mjs", 'import fs from "node:fs";const cost=Number(fs.readFileSync("cost.txt")), size=Number(fs.readFileSync(' +
+    JSON.stringify(join(cwd,"size.txt")) + '));if(process.argv.includes("--confirm")&&size!==10)throw Error("unexpected confirmation");console.log(JSON.stringify({metrics:{cost,size}}))');
+  save();
+  commit();
+  write("cost.txt", "6");
+  const preview = ok("review", "--base", "HEAD", "--repeat", "1", "--dry-run");
+  const receipt = ok(...preview.plan.argv.slice(1));
+  write("size.txt", "12");
+  const next = ok(...receipt.reproduce.argv.slice(1));
+  const rerun = run(...next.plan.argv.slice(1));
+  assert.equal(rerun.status, 1);
+  assert.doesNotMatch(rerun.stderr,/unexpected confirmation/);
+  const result = JSON.parse(rerun.stdout);
+  assert.equal(result.outcome,"blocked");
+  assert.equal(result.development.state,"passed");
+  assert.equal(result.confirmation.state,"skipped");
+  assert.equal(result.reproduction.state,"different");
+  assert.match(result.markdown,/development measurements differ/i);
+  assert.equal(result.reproduce,undefined);
+  assert(!result.markdown.includes(cwd));
+});
+
+
+test("review checks a separate confirmation fingerprint before any measurement and preserves it for the reviewer", (t) => {
+  const { ok, run, write } = confirmationProject(t);
+  write("cost.txt", "6");
+  const args = ["review", "--base", "HEAD", "--repeat", "1", "--dry-run"];
+  const first = ok(...args);
+  const pin = first.confirmation.fingerprint;
+  const declared = ok(...args, "--expect-confirmation", pin);
+  assert.equal(declared.plan.fingerprint, first.plan.fingerprint);
+  function pinned(argv) {
+    assert.equal(argv.filter((v) => v === "--expect-confirmation").length, 1);
+    assert.equal(argv[argv.indexOf("--expect-confirmation") + 1], pin);
+  }
+  pinned(declared.plan.argv);
+  const measured = ok(...declared.plan.argv.slice(1));
+  pinned(measured.reproduce.argv);
+
+  for (const value of ["", "a".repeat(63), "0".repeat(64)]) {
+    const result = run(...args, "--expect-confirmation=" + value);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /expect-confirmation|confirmation changed/i);
+  }
+
+  const mismatch = run(
+    ...declared.plan.argv.slice(1).map((v) => (v === pin ? "0".repeat(64) : v)),
+  );
+  assert.equal(mismatch.status, 1);
+  assert.equal(mismatch.stdout, "");
+  assert.match(mismatch.stderr, /confirmation changed/i);
+});
+
+test("confirmation setup previews exactly the written rules, then keeps the holdout out of development", (t) => {
+  const { cwd, run, ok, write, commit } = stagedProject(t);
+  mkdirSync(join(cwd, "data"));
+  write("data/dev.txt", "1");
+  write("data/hold out.txt", "10");
+  write(
+    "test.mjs",
+    'import fs from "node:fs";if(fs.existsSync("data/hold out.txt"))throw Error("holdout reached validation");if(Number(fs.readFileSync("cost.txt"))<3)process.exit(1)',
+  );
+  write(
+    "score.mjs",
+    'import fs from "node:fs";const hold=process.argv.includes("--confirmation");if(fs.existsSync("data/hold out.txt")!==hold)throw Error("wrong inputs");const score=Number(fs.readFileSync("cost.txt"))+Number(fs.readFileSync(hold?"data/hold out.txt":"data/dev.txt"));console.log(JSON.stringify({score,metrics:{accuracy:1,bytes:score}}))',
+  );
+  commit();
+  const named = ["--challenge", "tune"];
+  const args = [
+    "cost.txt",
+    "min",
+    "score.mjs",
+    "test.mjs",
+    "--command",
+    '["node","score.mjs"]',
+    "--validate",
+    '["node","test.mjs"]',
+    "--include",
+    "data",
+    "--holdout",
+    "./data/hold out.txt",
+    "--confirm-flag=--confirmation",
+    "--confirm-guard",
+    "accuracy:max:0.05",
+    "--confirm-guard",
+    "bytes:min",
+  ];
+  const setup = [...named, "setup", ...args, "--manifest-only"];
+  const file = join(cwd, "challenges/tune/aptllm.json");
+  const preview = run(...setup, "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert(!existsSync(file));
+  const confirmation = preview.stdout.match(
+    /^Confirmation ([a-f0-9]{64})$/m,
+  )?.[1];
+  assert(confirmation);
+  const trial = ok(...named, "try", ...args);
+  assert.equal(trial.score, 8);
+  assert.equal(trial.provisional, true);
+  assert(!existsSync(file));
+  const made = run(...setup);
+  assert.equal(made.status, 0, made.stderr);
+  const bytes = readFileSync(file, "utf8");
+  assert(
+    preview.stdout.includes("Proposed challenges/tune/aptllm.json\n" + bytes),
+  );
+  const spec = JSON.parse(bytes);
+  assert.deepEqual(spec.inputs, ["score.mjs", "test.mjs", "data/dev.txt"]);
+  assert.deepEqual(spec.confirmation, {
+    flag: "--confirmation",
+    inputs: ["data/hold out.txt"],
+    guards: [
+      { metric: "accuracy", direction: "max", tolerance: 0.05 },
+      { metric: "bytes", direction: "min", tolerance: 0 },
+    ],
+  });
+  assert.equal(ok(...named, "baseline").score, 8);
+  commit();
+  write("cost.txt", "6");
+  const plan = ok(
+    ...named,
+    "review",
+    "--base",
+    "HEAD",
+    "--repeat",
+    "1",
+    "--require-validation",
+    "--expect-confirmation",
+    confirmation,
+    "--dry-run",
+  ).plan;
+  const result = ok(...plan.argv.slice(1));
+  assert.equal(result.outcome, "improved");
+  assert.equal(result.development.pairs[0].working, 7);
+  assert.equal(result.confirmation.pairs[0].working, 16);
+  assert.equal(result.confirmation.pairs[0].guards.length, 2);
+  write("data/hold out.txt", "20");
+  assert.equal(ok(...named, "check").benchmark, result.benchmark);
+  assert.match(run(...plan.argv.slice(1)).stderr, /confirmation changed/i);
+});
+
+test("confirmation setup accepts a built-in split, supports shorthand and preserves owner files", (t) => {
+  const { cwd, run, write } = stagedProject(t);
+  write("private.txt", "separate");
+  const build = (name, ...args) =>
+    run(
+      "--challenge",
+      name,
+      "setup",
+      "cost.txt",
+      "score.mjs",
+      "min",
+      "--manifest-only",
+      ...args,
+    );
+  const read = (name) =>
+    JSON.parse(
+      readFileSync(join(cwd, "challenges", name, "aptllm.json"), "utf8"),
+    );
+  assert.equal(build("a", "--holdout", "private.txt").status, 0);
+  assert.deepEqual(read("a").confirmation, {
+    flag: "--confirm",
+    inputs: ["private.txt"],
+    guards: [],
+  });
+  assert.equal(build("a", "--confirm-flag=--confirm").status, 1);
+  assert.deepEqual(read("a").confirmation.inputs, ["private.txt"]);
+  assert.equal(build("b", "--confirm-flag=--confirmation").status, 0);
+  assert.deepEqual(read("b").confirmation, {
+    flag: "--confirmation",
+    inputs: [],
+    guards: [],
+  });
+  assert.equal(build("c", "--confirm-guard", "bytes:min").status, 0);
+  assert.equal(read("c").confirmation.flag, "--confirm");
+  assert.equal(build("d").status, 0);
+  assert(!Object.hasOwn(read("d"), "confirmation"));
+  for (const cmd of ["setup", "try"]) {
+    const help = run(cmd, "--help");
+    for (const flag of ["--holdout", "--confirm-flag", "--confirm-guard"])
+      assert(help.stdout.includes(flag));
+  }
+});
+
+test("confirmation setup rejects ambiguous boundaries and malformed guards before writing", (t) => {
+  const { cwd, write, run } = stagedProject(t);
+  write("held.txt", "held");
+  const setup = [
+    "--challenge",
+    "test",
+    "setup",
+    "cost.txt",
+    "min",
+    "score.mjs",
+    "--manifest-only",
+  ];
+  const argv = ["--command", '["node","score.mjs"]'];
+  for (const extra of [
+    ["--holdout", "held.txt", "--command", '["node","score.mjs","--confirm"]'],
+    ...[
+      ["--holdout", "cost.txt"],
+      ["--holdout", "SCORE.mjs"],
+      ["--holdout", "held.txt", "--holdout", "held.txt"],
+      ["--holdout", "not-here.txt"],
+      ["--holdout", "../parent.txt"],
+      ["--holdout", "credentials/report"],
+      ["--holdout", "challenges/test/aptllm.json"],
+      ["--holdout", "held.txt", "--editable", "held.txt"],
+      ["--confirm-flag=--holdout"],
+      ["--confirm-flag=--confirm", "--confirm-flag=--confirmation"],
+      ["--confirm-guard", "x:max", "--confirm-guard", "x:min"],
+      ["--confirm-guard", ""],
+      ...[
+        "1bad:max",
+        "max:x",
+        "x:max:",
+        "x:min:1:2",
+        "x:min:-0.1",
+        "x:min:1e500",
+        "x:min:1e-600",
+        "x:max:NaN",
+        "x > y:max",
+      ].map((s) => ["--confirm-guard", s]),
+      Array.from({ length: 17 }, (_, i) => ["--holdout", i + ".txt"]).flat(),
+    ].map((a) => [...argv, ...a]),
+  ]) {
+    const result = run(...setup, ...extra);
+    assert.equal(result.status, 1, JSON.stringify(extra));
+    assert.equal(result.stdout, "");
+    assert(!existsSync(join(cwd, "challenges/test/aptllm.json")));
+  }
+  for (const mode of ["--invite-only", "--all"]) {
+    assert.equal(run("setup", mode, "--holdout", "held.txt").status, 1);
+  }
+});
+
+test("guide offers alternative dry runs with the actual bounds and no project execution", (t) => {
+  const { ok, run, spec, save, write, cwd } = confirmationProject(t);
+  write("cost.txt", "6");
+  const brief = ok("guide", "--json");
+  const { compare, review, confirm } = brief.previews;
+  assert.deepEqual(Object.keys(brief.previews).sort(), [
+    "compare",
+    "confirm",
+    "review",
+  ]);
+  for (const option of [compare, review, confirm]) {
+    const argv = option.argv;
+    assert.deepEqual(argv.slice(0, 5), [
+      "aptllm",
+      "--challenge",
+      "default",
+      "--expect-benchmark",
+      brief.benchmark,
+    ]);
+    assert(argv.includes("--dry-run"));
+    assert(!argv.includes("--expect-plan"));
+    assert(!argv.includes("--validate"));
+    assert.deepEqual(argv.slice(6, 8), ["--base", "HEAD"]);
+    assert.equal(option.budget.maxMeasurements, option.budget.maxValidations);
+    const preview = ok(...argv.slice(1));
+    assert(preview.dryRun);
+    assert.equal(preview.benchmark, brief.benchmark);
+    assert(preview.plan.argv.includes("--expect-plan"));
+    assert.deepEqual(preview.budget, option.budget);
+    if (option === review) {
+      assert.equal(option.budget.maxMeasurements, 8);
+      assert(preview.policy.requireValidation);
+    } else {
+      assert.equal(option.budget.maxMeasurements, option === confirm ? 2 : 6);
+      assert.equal(!!preview.confirmation, option === confirm);
+      assert.equal(preview.budget.developmentPairs, option === confirm ? 0 : 3);
+      assert.equal(preview.budget.confirmationPairs, option === confirm ? 1 : 0);
+    }
+  }
+  assert.doesNotMatch(
+    JSON.stringify(brief.previews),
+    /score\.mjs|test\.mjs|holdout\.txt|quality/,
+  );
+  assert.equal(existsSync(join(cwd, ".aptllm")), false);
+  const marker = join(cwd, "started");
+  write(
+    "test.mjs",
+    'import {writeFileSync} from "node:fs";writeFileSync(' +
+      JSON.stringify(marker) +
+      ',"unexpected");',
+  );
+  const stale = run(...review.argv.slice(1));
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stderr, /benchmark/i);
+  assert.equal(existsSync(marker), false);
+  spec.confirmation = {
+    flag: "--confirm",
+    inputs: ["not-on-this-machine.txt"],
+  };
+  save();
+  assert(ok("guide", "--json").previews.review);
+  spec.status = "guard";
+  save();
+  assert.deepEqual(Object.keys(ok("guide", "--json").previews).sort(), [
+    "compare",
+    "confirm",
+  ]);
+  delete spec.status;
+  delete spec.validate;
+  save();
+  const noGate = ok("guide", "--json").previews;
+  assert(!noGate.review.argv.includes("--require-validation"));
+  for (const option of Object.values(noGate))
+    assert.equal(option.budget.maxValidations, 0);
+  delete spec.confirmation;
+  save();
+  assert.deepEqual(Object.keys(ok("guide", "--json").previews), ["compare"]);
+  spec.confirmation = { flag: "--unsupported" };
+  save();
+  const invalid = ok("guide", "--json");
+  assert(invalid.confirmationError);
+  assert.deepEqual(invalid.previews, {});
+});
+
+test("top-level help starts with inspection and explains final review and replay", (t) => {
+  const { run } = stagedProject(t);
+  const help = run("--help");
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /^AptLLM/);
+  assert.match(
+    help.stdout,
+    /aptllm list[\s\S]*aptllm .*guide[\s\S]*aptllm .*baseline/,
+  );
+  assert.match(help.stdout, /--reproduce/);
+  assert.match(help.stdout, /review --base REV --dry-run/);
+  assert.match(help.stdout, /--expect-benchmark SHA256.*review/);
+  assert.match(run("guide", "--help").stdout, /previews/);
 });
