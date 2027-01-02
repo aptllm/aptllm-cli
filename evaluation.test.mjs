@@ -3036,6 +3036,165 @@ test("review previews one bounded decision and emits a local receipt only after 
   assert.match(run("guide").stdout,/review --base HEAD --dry-run/);
 });
 
+function reviewBundle(source, native = false) {
+  const { challenge, benchmark, base, baseSha256, workingSha256, confirmationFingerprint } = source;
+  const required = source.validation === "pending";
+  const argv = [
+    "aptllm", "--challenge", challenge, "--expect-benchmark", benchmark,
+    "review", "--base", base, ...(required ? ["--require-validation"] : []),
+    "--expect-confirmation", confirmationFingerprint, "--dry-run",
+  ];
+  return {
+    state: "passed", benchmark,
+    ...(native ? {settings: {revision: base, challenge}} : {revision: base, digest: workingSha256}),
+    replayEvaluations: 4, replayValidations: required ? 4 : 0,
+    validation: required ? "passed" : "undeclared",
+    preview: {challenge, benchmark, base, baseSha256, workingSha256, confirmationFingerprint, argv, command: argv.join(" ")},
+  };
+}
+
+test("review bundle checks the exact edit before preview and returns the ordinary pinned plan", t => {
+  const { ok, run, write, cwd } = confirmationProject(t);
+  const file = "new review.json";
+  write("cost.txt", "6");
+  const flags = ["--min-gain", "0.25", "--repeat", "2"];
+  const manual = ok("review", "--base", "HEAD", "--require-validation", "--dry-run", ...flags);
+  const bundle = reviewBundle(manual);
+  bundle.description = "private note from the author";
+  write(file, JSON.stringify(bundle));
+  const args = ["review", "--bundle", file, "--dry-run", ...flags];
+  const preview = ok(...args);
+  assert.deepEqual(preview, { ...manual, bundle: { inputs: "matched" } });
+  assert.equal(preview.validation, "pending");
+  assert.ok(!JSON.stringify(preview).includes(file));
+  assert.ok(!JSON.stringify(preview).includes("private note"));
+  assert.ok(!JSON.stringify(preview).includes(cwd));
+  assert.deepEqual(ok(...args, "--challenge", manual.challenge, "--base", "HEAD",
+    "--expect-benchmark", manual.benchmark, "--expect-confirmation", manual.confirmationFingerprint), preview);
+  write("cost.txt", "6 ");
+  // A manual preview can describe this other edit. A bundle preview must refuse it.
+  assert.notEqual(ok(...bundle.preview.argv.slice(1)).workingSha256, manual.workingSha256);
+  const changed = run(...args);
+  assert.equal(changed.status, 1);
+  assert.equal(changed.stdout, "");
+  assert.match(changed.stderr, /edit.*bundle|bundle.*edit/i);
+  assert.match(run(...preview.plan.argv.slice(1)).stderr, /plan changed/i);
+  write("cost.txt", "6");
+  write(file, "moved");
+  const result = ok(...preview.plan.argv.slice(1));
+  assert.equal(result.outcome, "improved");
+  assert.equal(result.planFingerprint, manual.plan.fingerprint);
+  assert.ok(!JSON.stringify(result).includes(file));
+  assert.match(run("review", "--help").stdout, /--bundle.*--dry-run/);
+});
+
+test("review bundle uses local rules and never upgrades a missing validator", t => {
+  const { ok, run, write, spec, save, commit, cwd } = confirmationProject(t);
+  delete spec.validate;
+  save();
+  commit();
+  write("cost.txt", "6");
+  const manual = ok("review", "--base", "HEAD", "--dry-run");
+  const native = reviewBundle(manual, true);
+  const file = "native review.json";
+  write(file, JSON.stringify(native));
+  const args = ["review", "--bundle=" + join(cwd, file), "--dry-run"];
+  const preview = ok(...args);
+  assert.deepEqual(preview, { ...manual, bundle: { inputs: "matched" } });
+  assert.equal(preview.budget.maxValidations, 0);
+  assert.equal(preview.validation, "undeclared");
+  assert.match(run(...args, "--require-validation").stderr, /validate/i);
+  write(file, JSON.stringify(reviewBundle({...manual, validation: "pending"}, true)));
+  assert.match(run(...args).stderr, /validat/i);
+});
+
+test("review bundle refuses contradictory pins, claims and commands without measuring", t => {
+  const { ok, run, write, commit, cwd } = confirmationProject(t);
+  const marker = join(cwd, "started");
+  write("test.mjs", 'import fs from "node:fs";fs.writeFileSync(' + JSON.stringify(marker) + ',"started");');
+  commit();
+  write("cost.txt", "6");
+  const manual = ok("review", "--base", "HEAD", "--require-validation", "--dry-run");
+  const file = "private-review.json";
+  const args = ["review", "--bundle", file, "--dry-run"];
+  const pin = "a".repeat(64);
+  const refused = (extra = []) => {
+    const answer = run(...args, ...extra);
+    assert.equal(answer.status, 1);
+    assert.equal(answer.stdout, "");
+    assert.doesNotMatch(answer.stderr, /private-review|private-warning/);
+    assert.equal(existsSync(marker), false);
+  };
+  for (const change of [
+    b => { b.state = "no-gain"; },
+    b => { b.replayEvaluations = 3; },
+    b => { b.replayValidations = 0; },
+    b => { b.validation = "undeclared"; },
+    b => { b.benchmark = pin; },
+    b => { b.revision = "HEAD"; },
+    b => { b.preview.baseSha256 = pin; },
+    b => { b.preview.workingSha256 = b.digest = pin; },
+    b => { b.preview.challenge = "bad name"; },
+    b => { b.preview.argv.push("--expect-plan", pin); },
+    b => { b.preview.command += " private-warning"; },
+    b => { b.preview.confirmationFingerprint = [pin]; },
+    b => { delete b.preview; },
+  ]) {
+    const item = reviewBundle(manual);
+    change(item);
+    write(file, JSON.stringify(item));
+    refused();
+  }
+  for (const edit of [{benchmark: pin}, {confirmationFingerprint: pin}, {base: "b".repeat(40)}, {validation:"undeclared"}]) {
+    write(file, JSON.stringify(reviewBundle({...manual, ...edit})));
+    refused();
+  }
+  write(file, JSON.stringify(reviewBundle(manual)));
+  for (const extra of [
+    ["--challenge", "another"], ["--expect-confirmation", pin],
+    ["--challenge", "default", "--expect-benchmark", pin], ["--bundle", file],
+    ["--reproduce", [pin,pin,pin].join(".")], ["--expect-plan", pin],
+  ]) refused(extra);
+  for (const flags of [[], ["--expect-plan", manual.plan.fingerprint]]) {
+    const r = run("review", "--bundle", file, ...flags);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--dry-run/);
+    assert.equal(r.stdout, "");
+    assert.equal(existsSync(marker), false);
+  }
+  assert.equal(ok(...args).bundle.inputs, "matched");
+  assert.equal(existsSync(marker), false);
+});
+
+test("review bundle reads only bounded regular UTF-8 files and keeps diagnostics private", t => {
+  const { ok, run, write, cwd } = confirmationProject(t);
+  write("cost.txt", "6");
+  const data = JSON.stringify(reviewBundle(ok("review", "--base", "HEAD", "--dry-run")));
+  const file = "private-warning.json";
+  const refused = () => {
+    const r = run("review", "--bundle", file, "--dry-run");
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /review bundle/i);
+    assert.doesNotMatch(r.stderr, /private-warning|Native stack|SyntaxError/);
+    assert.equal(r.stdout, "");
+  };
+  refused();
+  for (const raw of ["", "private-warning", "null", "[]", "{}", data + " ".repeat(262144),
+    Buffer.concat([Buffer.from('{"private-warning":"'), Buffer.from([255]), Buffer.from('",'+data.slice(1))])]) {
+    write(file, raw);
+    refused();
+  }
+  renameSync(join(cwd, file), join(cwd, "invalid"));
+  if (process.platform !== "win32") {
+    write("other", data);
+    symlinkSync("other", join(cwd, file));
+    refused();
+    renameSync(join(cwd, file), join(cwd, "redirected"));
+  }
+  mkdirSync(join(cwd, file));
+  refused();
+});
+
 test("review withholds confirmation on ties, validation failures, losses and insufficient gains", t => {
   const {spec,ok,write,save,commit,run} = confirmationProject(t);
   spec.confirmation={flag:"--confirm"};
