@@ -115,6 +115,7 @@ try {
   const reviewHelp = cli("review","--help");
   assert.match(reviewHelp, /--expect-plan/);
   assert.match(reviewHelp, /--expect-confirmation/);
+  assert.match(reviewHelp, /--bundle .*review\.json --dry-run/);
   for (const command of ["setup","try"]) {
     const help = cli(command,"--help");
     for (const flag of ["--holdout","--confirm-flag","--confirm-guard"])

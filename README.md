@@ -291,6 +291,22 @@ The plan binds both phases and the review policy. If the files change, inspect t
 
 The `markdown` field gives a pull request summary from that same run. Inspect names, scores and hashes before sharing. Include the environment, project test results and failed attempts. Local evidence cannot certify correctness, independence or statistical significance. Keep confirmation data out of tuning and arrange an independent rerun.
 
+### Check a Runner patch before measuring
+
+For a Runner bundle with a `preview` in `review.json`, start in a trusted checkout of the base commit. Inspect `candidate.patch` and the project rules. Apply the patch yourself, then run
+
+```sh
+aptllm review --bundle ../bundle/review.json --dry-run
+```
+
+`bundle.inputs` is `matched` when the base commit, benchmark, confirmation rules and both solution hashes agree. A one-byte difference stops the preview. This checks the local inputs only. It cannot establish who created the bundle or confirm a score. The CLI never executes instructions from the file.
+
+- Use a regular UTF-8 JSON file up to 256 KiB. Keep the bundle outside the checkout. For older bundles without a preview, inspect the original revision and use the manual instructions above.
+- The preview keeps required validation in the plan. Add `--require-validation` to stop on an undeclared validator. If the author intended a check that is missing, fix the challenge first.
+- Check the budget and run the project tests, including one that catches a shortcut. Use the returned `plan.command` or `plan.argv` once. It pins the checked edit and needs no bundle file. A later edit requires a new preview.
+
+For results from an earlier CLI review, use `--reproduce` below.
+
 ### Reproduce a review in another checkout
 
 Use the same CLI build and check out the exact edit. Inspect the code, toolchain and environment first. Copy the `reproduce.command` from the original JSON or its Markdown summary. This `--dry-run` preview checks the base, edit, benchmark, confirmation inputs and policy before any measurements. Treat the command and source as untrusted until reviewed.

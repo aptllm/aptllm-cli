@@ -1,8 +1,12 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 export const reviewUsage = [
   "aptllm [--challenge NAME] review --base REV [--repeat 1..20] [--min-gain NUMBER] [--require-validation] [--expect-confirmation SHA256] [--reproduce PLAN.DEVELOPMENT.RESULT] (--dry-run | --expect-plan SHA256)",
+  "aptllm review --bundle PATH/TO/review.json --dry-run [--repeat 1..20] [--min-gain NUMBER] [--require-validation]",
+  "After inspecting and applying the patch, check its exact inputs against a Runner review bundle. This checks files and rules only. It does not verify the author or scores.",
   "Preview one selected edit. No project code runs until you execute the returned plan.command or plan.argv with --expect-plan.",
   "Requires an open challenge with confirmation and unchanged benchmark files. Uses three development pairs by default.",
   "Use --expect-confirmation with the full confirmation fingerprint to check the held-out rules before starting development.",
@@ -189,12 +193,77 @@ function markdown(report) {
   return lines.join("\n");
 }
 
-export async function reviewChange(args, compare, expected, parseLimit) {
+// Read only the file the reviewer selected. Do not follow paths, run commands,
+// apply patches or import scores from the bundle.
+function bundleData(path) {
+  const limit = 256 * 1024;
+  try {
+    const before = lstatSync(path);
+    if (!before.isFile() || !before.size || before.size > limit) throw Error();
+    const fd = openSync(path, constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile() || file.dev !== before.dev || file.ino !== before.ino ||
+        file.size !== before.size) throw Error();
+      const bytes = Buffer.alloc(file.size + 1);
+      let used = 0;
+      while (used < bytes.length) {
+        const n = readSync(fd, bytes, used, bytes.length - used, null);
+        if (!n) break;
+        used += n;
+      }
+      const data = bytes.subarray(0, used);
+      if (used !== file.size || !isUtf8(data)) throw Error();
+      return JSON.parse(data.toString("utf8"));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    throw Error("Cannot read the review bundle. Choose a regular UTF-8 review.json file up to 256 KiB.");
+  }
+}
+
+function readBundle(path) {
+  const record = bundleData(path);
+  const p = record?.preview;
+  const sha = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  const required = record?.validation === "passed";
+  if (
+    !p || typeof p.challenge !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(p.challenge) ||
+    typeof p.base !== "string" || !/^[a-f0-9]{40}$/.test(p.base) ||
+    ![p.benchmark, p.confirmationFingerprint, p.baseSha256, p.workingSha256].every(sha) ||
+    record.state !== "passed" || record.benchmark !== p.benchmark ||
+    (!required && record.validation !== "undeclared") ||
+    record.replayEvaluations !== 4 || record.replayValidations !== (required ? 4 : 0)
+  ) throw Error("Incomplete review bundle. Check the Runner version, replay and validation status.");
+
+  // Both workers supply the same preview. Bun also records the revision
+  // and edit digest. The native worker keeps the revision in its settings.
+  const native = Object.hasOwn(record, "settings");
+  if (
+    (native && (record.settings?.revision !== p.base || record.settings?.challenge !== p.challenge)) ||
+    ((!native || Object.hasOwn(record, "revision")) && record.revision !== p.base) ||
+    ((!native || Object.hasOwn(record, "digest")) && record.digest !== p.workingSha256)
+  ) throw Error("The review bundle disagrees about the revision or edit.");
+  const argv = [
+    "aptllm", "--challenge", p.challenge, "--expect-benchmark", p.benchmark,
+    "review", "--base", p.base, ...(required ? ["--require-validation"] : []),
+    "--expect-confirmation", p.confirmationFingerprint, "--dry-run",
+  ];
+  if (!Array.isArray(p.argv) || p.argv.length !== argv.length ||
+    argv.some((arg, i) => p.argv[i] !== arg) || p.command !== argv.join(" "))
+    throw Error("The review bundle instructions disagree with its inputs or validation status.");
+  return { ...p, required };
+}
+
+export async function reviewChange(args, inspect, expected, parseLimit) {
   const { values, tokens } = parseArgs({
     args,
     tokens: true,
     options: {
       base: { type: "string" },
+      bundle: { type: "string" },
       repeat: { type: "string" },
       "min-gain": { type: "string" },
       "require-validation": { type: "boolean" },
@@ -208,8 +277,18 @@ export async function reviewChange(args, compare, expected, parseLimit) {
   if (values.help) return reviewUsage;
   if (new Set(tokens.map((t) => t.name)).size !== tokens.length)
     throw Error("Specify each review option once.");
+  const fromBundle = values.bundle !== undefined;
+  if (fromBundle && (!values["dry-run"] || values["expect-plan"] !== undefined || values.reproduce !== undefined))
+    throw Error("Use --bundle only with --dry-run. Execute the returned plan separately or use --reproduce for measured results.");
+  const bundle = fromBundle ? readBundle(values.bundle) : undefined;
+  if (bundle && ((expected && bundle.benchmark !== expected) ||
+    (values["expect-confirmation"] !== undefined && bundle.confirmationFingerprint !== values["expect-confirmation"])))
+    throw Error("Your benchmark or confirmation fingerprint differs from the review bundle.");
+  const compare = (options, pin) => inspect(options, pin, bundle?.challenge);
+  const revision = values.base ?? bundle?.base;
+  const confirmationPin = values["expect-confirmation"] ?? bundle?.confirmationFingerprint;
   const repeat = values.repeat ?? "3";
-  if (!values.base || !/^(?:[1-9]|1[0-9]|20)$/.test(repeat))
+  if (!revision || !/^(?:[1-9]|1[0-9]|20)$/.test(repeat))
     throw Error(reviewUsage);
   const minimumGain = parseLimit(values["min-gain"] ?? "0", "--min-gain");
   if (minimumGain < 0)
@@ -237,15 +316,21 @@ export async function reviewChange(args, compare, expected, parseLimit) {
   const fixed = await compare(
     [
       "--base",
-      values.base,
+      revision,
       "--confirm",
       "--dry-run",
-      ...(values["expect-confirmation"] !== undefined
-        ? ["--expect-confirmation", values["expect-confirmation"]]
-        : []),
+      ...(confirmationPin !== undefined ? ["--expect-confirmation", confirmationPin] : []),
     ],
-    expected,
+    expected ?? bundle?.benchmark,
   );
+  if (bundle) {
+    if (fixed.base !== bundle.base || fixed.baseSha256 !== bundle.baseSha256)
+      throw Error("The base revision or original files differ from the review bundle.");
+    if (fixed.workingSha256 !== bundle.workingSha256)
+      throw Error("The local edit differs from the review bundle. Check the patch and local changes before previewing again.");
+    if ((fixed.validation === "pending") !== bundle.required)
+      throw Error("The local validation rule differs from the review bundle.");
+  }
   if (fixed.status !== "open")
     throw Error(
       "Use compare for a regression guard. Review requires an open challenge.",
@@ -259,7 +344,7 @@ export async function reviewChange(args, compare, expected, parseLimit) {
       "Review requires unchanged file permissions. Inspect the mode change separately with compare.",
     );
   const declared = fixed.validation === "pending";
-  const requireValidation = !!values["require-validation"];
+  const requireValidation = !!values["require-validation"] || !!bundle?.required;
   if (requireValidation && !declared)
     throw Error("Declare validate in aptllm.json before requiring validation.");
   const devArgs = ["--base", fixed.base, "--repeat", repeat];
@@ -346,6 +431,7 @@ export async function reviewChange(args, compare, expected, parseLimit) {
         },
       }),
       dryRun: true,
+      ...(bundle && { bundle: { inputs: "matched" } }),
       metric: fixed.metric,
       validation: fixed.validation,
       warnings: fixed.warnings,

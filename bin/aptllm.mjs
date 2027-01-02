@@ -1706,6 +1706,8 @@ Measure in a trusted checkout without secrets
   aptllm [--challenge NAME] review --base REV --dry-run
     Preview one edit and confirm only if all three development pairs pass.
     Use review --help for --min-gain, --require-validation and --reproduce.
+  aptllm review --bundle PATH/TO/review.json --dry-run
+    Match the applied patch to a Runner bundle before measuring.
   aptllm [--challenge NAME] compare --base REV --confirm --dry-run
     Preview confirmation separately if you already compared the edit.
   aptllm [--challenge NAME] compare --help    See comparison and output options
@@ -2586,7 +2588,11 @@ async function main() {
   }
   if (command === "inspect-results" && !selected) return inspectResults(root,args);
   if (command === "review") {
-    return reviewChange(args, (options, pin) => compare(root, selected, options, undefined, pin), expected, scoreLimit);
+    return reviewChange(args, (options, pin, challenge) => {
+      if (challenge && selected && selected !== challenge)
+        throw Error("Your challenge differs from the review bundle.");
+      return compare(root, challenge ?? selected, options, undefined, pin);
+    }, expected, scoreLimit);
   }
   if (command === "compare") return compare(root, selected, args, undefined, expected);
   if (command === "try") return trial(root, selected ?? "default", args);
